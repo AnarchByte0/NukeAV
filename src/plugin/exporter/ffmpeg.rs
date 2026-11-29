@@ -93,13 +93,36 @@ impl FFmpegEncoder {
         (*codec_ctx).time_base = AVRational { num: 1, den: fps };
         (*codec_ctx).framerate = AVRational { num: fps, den: 1 };
         
-        let dst_fmt = if colorspace == 1 || colorspace == 2 {
-            AV_PIX_FMT_YUV420P10LE
+        // Pick the best pixel format supported by this specific encoder.
+        // Hardware encoders (av1_amf, av1_nvenc, av1_qsv) require p010le for 10-bit
+        // and prefer nv12 for 8-bit, whereas software encoders use yuv420p10le / yuv420p.
+        let preferred_fmts: &[AVPixelFormat] = if colorspace == 1 || colorspace == 2 {
+            if vcodec_name.contains("nvenc") || vcodec_name.contains("amf") || vcodec_name.contains("qsv") {
+                &[AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
+            } else {
+                &[AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P]
+            }
         } else if colorspace == 3 {
-            AV_PIX_FMT_RGBA
+            &[AV_PIX_FMT_RGBA, AV_PIX_FMT_BGRA, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
+        } else if vcodec_name.contains("amf") || vcodec_name.contains("qsv") || vcodec_name.contains("nvenc") {
+            &[AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
         } else {
-            AV_PIX_FMT_YUV420P
+            &[AV_PIX_FMT_YUV420P, AV_PIX_FMT_NV12]
         };
+
+        let mut dst_fmt = preferred_fmts[0];
+        if !(*codec).pix_fmts.is_null() {
+            'outer: for &pref in preferred_fmts {
+                let mut i = 0;
+                while *(*codec).pix_fmts.add(i) != AV_PIX_FMT_NONE {
+                    if *(*codec).pix_fmts.add(i) == pref {
+                        dst_fmt = pref;
+                        break 'outer;
+                    }
+                    i += 1;
+                }
+            }
+        }
         (*codec_ctx).pix_fmt = dst_fmt;
         (*codec_ctx).bit_rate = bitrate;
 

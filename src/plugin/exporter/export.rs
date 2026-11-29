@@ -347,6 +347,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                 for &candidate in vcodec_candidates {
                                                     let cand_is_hw = candidate.contains("nvenc") || candidate.contains("amf") || candidate.contains("qsv");
                                                     let cand_passes = if multipass > 0 && !cand_is_hw { 2 } else { 1 };
+                                                    let encoder_pass = if cand_passes > 1 { pass_num } else { 0 };
                                                     let enable_audio_this_pass = audio_render_initialized && multiplexer_choice != 2 && (pass_num == cand_passes);
                                                     log_debug(&format!("Trying video encoder: {}", candidate));
                                                     match crate::exporter::ffmpeg::FFmpegEncoder::new(
@@ -378,7 +379,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         container_choice,
                                                         film_grain,
                                                         &custom_flags,
-                                                        pass_num,
+                                                        encoder_pass,
                                                         current_stats_in,
                                                     ) {
                                                         Ok(enc) => {
