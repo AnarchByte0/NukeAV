@@ -25,12 +25,15 @@ fn log_debug(msg: &str) {
 pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void) -> prMALError {
     log_debug("--- handle_export STARTED ---");
     let mut aborted_flag = false;
+    let mut export_error: Option<prMALError> = None;
     let export_rec = param1 as *mut exDoExportRec;
     if export_rec.is_null() {
         log_debug("Error: export_rec is null");
+        return PrExportReturnValue_exportReturn_InternalError as prMALError;
     }
     if std_parms.is_null() {
         log_debug("Error: std_parms is null");
+        return PrExportReturnValue_exportReturn_InternalError as prMALError;
     }
     
     if !export_rec.is_null() && !std_parms.is_null() {
@@ -242,40 +245,22 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             
                             log_debug(&format!("params: codec: {}, enc: {}, size: {}x{}, br: {}, sr: {}, ch: {}, container: {}", codec_choice, encoder_choice, width, height, target_bitrate, sample_rate, channels, container_choice));
                             
-                             // Hardware/software prioritisation for Auto (0, 0)
-                             let vcodec = match (codec_choice, encoder_choice) {
-                                 (0, 0) => {
-                                     // Priority for AV1 Auto selection: NVENC -> AMF -> QSV -> CPU
-                                     if crate::ffmpeg_ffi::avcodec_find_encoder_by_name(b"av1_nvenc\0".as_ptr() as *const c_char).is_null() == false {
-                                         "av1_nvenc"
-                                     } else if crate::ffmpeg_ffi::avcodec_find_encoder_by_name(b"av1_amf\0".as_ptr() as *const c_char).is_null() == false {
-                                         "av1_amf"
-                                     } else if crate::ffmpeg_ffi::avcodec_find_encoder_by_name(b"av1_qsv\0".as_ptr() as *const c_char).is_null() == false {
-                                         "av1_qsv"
-                                     } else {
-                                         "libaom_av1"
-                                     }
-                                 },
-                                 (0, 1) => "libaom_av1", // CPU
-                                 (0, 2) => "av1_nvenc", // Nvidia
-                                 (0, 3) => "av1_amf",   // AMD
-                                 (0, 4) => "av1_qsv",   // Intel
-                                 (1, 0) => {
-                                     // Priority for VP9 Auto selection: NVENC -> QSV -> CPU
-                                     if crate::ffmpeg_ffi::avcodec_find_encoder_by_name(b"vp9_nvenc\0".as_ptr() as *const c_char).is_null() == false {
-                                         "vp9_nvenc"
-                                     } else if crate::ffmpeg_ffi::avcodec_find_encoder_by_name(b"vp9_qsv\0".as_ptr() as *const c_char).is_null() == false {
-                                         "vp9_qsv"
-                                     } else {
-                                         "libvpx-vp9"
-                                     }
-                                 },
-                                 (1, 1) => "libvpx-vp9",// CPU
-                                 (1, 2) => "vp9_nvenc", // Nvidia
-                                 (1, 3) => "libvpx-vp9",// AMD (fallback to CPU if AMF VP9 is unavailable)
-                                 (1, 4) => "vp9_qsv",   // Intel
-                                 (2, _) => "libvpx",    // VP8
-                                 _ => "libaom_av1",
+                             // Ordered candidate list for hardware/software fallback.
+                             // `avcodec_find_encoder_by_name` only checks compiled-in codecs,
+                             // so `Auto` must actually probe initialization in priority order.
+                             let vcodec_candidates: &[&str] = match (codec_choice, encoder_choice) {
+                                 (0, 0) => &["av1_nvenc", "av1_amf", "av1_qsv", "libaom-av1"],
+                                 (0, 1) => &["libaom-av1"], // CPU
+                                 (0, 2) => &["av1_nvenc"],  // Nvidia
+                                 (0, 3) => &["av1_amf"],    // AMD
+                                 (0, 4) => &["av1_qsv"],    // Intel
+                                 (1, 0) => &["vp9_nvenc", "vp9_qsv", "libvpx-vp9"],
+                                 (1, 1) => &["libvpx-vp9"], // CPU
+                                 (1, 2) => &["vp9_nvenc"],  // Nvidia
+                                 (1, 3) => &["libvpx-vp9"], // AMD (fallback to CPU if AMF VP9 is unavailable)
+                                 (1, 4) => &["vp9_qsv"],    // Intel
+                                 (2, _) => &["libvpx"],     // VP8
+                                 _ => &["libaom-av1"],
                              };
 
                             let audio_codec = match audio_codec_choice {
@@ -349,47 +334,101 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                          let output_path = os_string;
                                          log_debug(&format!("output_path: {}", output_path));
                                         
-                                        let is_hardware = vcodec.contains("nvenc") || vcodec.contains("amf") || vcodec.contains("qsv");
-                                        let total_passes = if multipass > 0 && !is_hardware { 2 } else { 1 };
+                                        let mut selected_vcodec: Option<&str> = None;
+                                        let mut total_passes = 1;
                                         let mut stats_in_buffer = Vec::<u8>::new();
-                                        
-                                        for pass_num in 1..=total_passes {
+                                        let mut pass_num = 1;
+
+                                        while pass_num <= total_passes {
                                             let current_stats_in = if pass_num == 2 { Some(stats_in_buffer.as_slice()) } else { None };
-                                            
-                                            match crate::exporter::ffmpeg::FFmpegEncoder::new(
-                                                &output_path,
-                                                vcodec,
-                                                width as i32,
-                                                height as i32,
-                                                fps as i32,
-                                                (target_bitrate * 1000000.0) as i64,
-                                                audio_render_initialized && multiplexer_choice != 2 && pass_num == total_passes,
-                                                audio_codec,
-                                                sample_rate as i32,
-                                                channels as i32,
-                                                bitrate_mode,
-                                                (max_bitrate * 1000000.0) as i64,
-                                                audio_bitrate,
-                                                gop_size,
-                                                profile,
-                                                level,
-                                                tier,
-                                                colorspace,
-                                                
-                                                // OBS-like options
-                                                preset,
-                                                tuning,
-                                                multipass,
-                                                lookahead,
-                                                spatial_aq,
-                                                bframes,
-                                                bframe_ref,
-                                                container_choice,
-                                                film_grain,
-                                                &custom_flags,
-                                                pass_num,
-                                                current_stats_in,
-                                            ) {
+                                            let mut encoder_result: Result<crate::exporter::ffmpeg::FFmpegEncoder, String> = Err("No video encoder candidates".into());
+
+                                            if pass_num == 1 && selected_vcodec.is_none() {
+                                                for &candidate in vcodec_candidates {
+                                                    let cand_is_hw = candidate.contains("nvenc") || candidate.contains("amf") || candidate.contains("qsv");
+                                                    let cand_passes = if multipass > 0 && !cand_is_hw { 2 } else { 1 };
+                                                    let enable_audio_this_pass = audio_render_initialized && multiplexer_choice != 2 && (pass_num == cand_passes);
+                                                    log_debug(&format!("Trying video encoder: {}", candidate));
+                                                    match crate::exporter::ffmpeg::FFmpegEncoder::new(
+                                                        &output_path,
+                                                        candidate,
+                                                        width as i32,
+                                                        height as i32,
+                                                        fps as i32,
+                                                        (target_bitrate * 1000000.0) as i64,
+                                                        enable_audio_this_pass,
+                                                        audio_codec,
+                                                        sample_rate as i32,
+                                                        channels as i32,
+                                                        bitrate_mode,
+                                                        (max_bitrate * 1000000.0) as i64,
+                                                        audio_bitrate,
+                                                        gop_size,
+                                                        profile,
+                                                        level,
+                                                        tier,
+                                                        colorspace,
+                                                        preset,
+                                                        tuning,
+                                                        multipass,
+                                                        lookahead,
+                                                        spatial_aq,
+                                                        bframes,
+                                                        bframe_ref,
+                                                        container_choice,
+                                                        film_grain,
+                                                        &custom_flags,
+                                                        pass_num,
+                                                        current_stats_in,
+                                                    ) {
+                                                        Ok(enc) => {
+                                                            selected_vcodec = Some(candidate);
+                                                            total_passes = cand_passes;
+                                                            encoder_result = Ok(enc);
+                                                            break;
+                                                        }
+                                                        Err(e) => {
+                                                            log_debug(&format!("Encoder '{}' failed: {}", candidate, e));
+                                                            encoder_result = Err(e);
+                                                        }
+                                                    }
+                                                }
+                                            } else if let Some(vcodec) = selected_vcodec {
+                                                encoder_result = crate::exporter::ffmpeg::FFmpegEncoder::new(
+                                                    &output_path,
+                                                    vcodec,
+                                                    width as i32,
+                                                    height as i32,
+                                                    fps as i32,
+                                                    (target_bitrate * 1000000.0) as i64,
+                                                    audio_render_initialized && multiplexer_choice != 2 && pass_num == total_passes,
+                                                    audio_codec,
+                                                    sample_rate as i32,
+                                                    channels as i32,
+                                                    bitrate_mode,
+                                                    (max_bitrate * 1000000.0) as i64,
+                                                    audio_bitrate,
+                                                    gop_size,
+                                                    profile,
+                                                    level,
+                                                    tier,
+                                                    colorspace,
+                                                    preset,
+                                                    tuning,
+                                                    multipass,
+                                                    lookahead,
+                                                    spatial_aq,
+                                                    bframes,
+                                                    bframe_ref,
+                                                    container_choice,
+                                                    film_grain,
+                                                    &custom_flags,
+                                                    pass_num,
+                                                    current_stats_in,
+                                                );
+                                            }
+
+                                            match encoder_result {
                                             Ok(mut encoder) => {
                                                 log_debug("FFmpegEncoder initialized successfully");
                                                 // Render Loop
@@ -584,6 +623,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                 log_debug(&format!("Render loop finished. Total frames: {}", frame_index));
                                                 if let Err(e) = encoder.finish() {
                                                     log_debug(&format!("Error during encoder.finish: {}", e));
+                                                    crate::log_debug!("Export error during finish: {}", e);
+                                                    export_error = Some(PrExportReturnValue_exportReturn_ErrVideoEncoder as prMALError);
                                                 } else {
                                                     log_debug("Encoder finished and trailer written successfully");
                                                     if pass_num == 1 && total_passes == 2 {
@@ -597,13 +638,17 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                             }
                                             Err(e) => {
                                                 log_debug(&format!("FFmpegEncoder::new failed: {}", e));
+                                                crate::log_debug!("FFmpegEncoder::new failed: {}", e);
+                                                export_error = Some(PrExportReturnValue_exportReturn_ErrVideoEncoderCreation as prMALError);
+                                                break;
                                             }
                                         }
                                         
-                                        if aborted_flag {
+                                        if aborted_flag || export_error.is_some() {
                                             break;
                                         }
-                                    } // for pass_num
+                                        pass_num += 1;
+                                    } // while pass_num
                                     
                                     if audio_render_initialized {
                                         let audio_suite = &*(audio_suite_ptr as *const PrSDKSequenceAudioSuite);
@@ -647,6 +692,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
     log_debug("--- handle_export FINISHED ---");
     if aborted_flag {
         PrExportReturnValue_exportReturn_Abort as prMALError
+    } else if let Some(err) = export_error {
+        err
     } else {
         malNoError as prMALError
     }

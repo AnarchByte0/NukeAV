@@ -131,8 +131,10 @@ impl FFmpegEncoder {
             (*codec_ctx).gop_size = 250; // auto fallback
         }
 
-        // B-Frames
-        (*codec_ctx).max_b_frames = bframes;
+        // B-Frames (only enable for encoders that support B-frames in this pipeline)
+        if vcodec_name.contains("nvenc") || vcodec_name.contains("qsv") {
+            (*codec_ctx).max_b_frames = bframes;
+        }
 
         // Apply rate control to codec context
         if vcodec_name.contains("nvenc") {
@@ -214,8 +216,73 @@ impl FFmpegEncoder {
             if let Some(t_str) = tune_str {
                 av_opt_set((*codec_ctx).priv_data, CString::new("tune").unwrap().as_ptr(), CString::new(t_str).unwrap().as_ptr(), 0);
             }
+        } else if vcodec_name.contains("amf") {
+            let rc_val = match bitrate_mode {
+                0 => "cbr",
+                1 => "cqp",
+                _ => "vbr_peak",
+            };
+            av_opt_set(
+                (*codec_ctx).priv_data,
+                CString::new("rc").unwrap().as_ptr(),
+                CString::new(rc_val).unwrap().as_ptr(),
+                0,
+            );
+
+            if bitrate_mode == 0 {
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = bitrate;
+                (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
+            } else if bitrate_mode == 1 {
+                av_opt_set((*codec_ctx).priv_data, CString::new("qp_i").unwrap().as_ptr(), CString::new("26").unwrap().as_ptr(), 0);
+                av_opt_set((*codec_ctx).priv_data, CString::new("qp_p").unwrap().as_ptr(), CString::new("28").unwrap().as_ptr(), 0);
+            } else {
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = max_bitrate;
+                (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
+            }
+
+            let quality_str = match preset {
+                0..=1 => "speed",
+                2..=4 => "balanced",
+                _ => "quality",
+            };
+            av_opt_set(
+                (*codec_ctx).priv_data,
+                CString::new("quality").unwrap().as_ptr(),
+                CString::new(quality_str).unwrap().as_ptr(),
+                0,
+            );
+        } else if vcodec_name.contains("qsv") {
+            if bitrate_mode == 0 {
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = bitrate;
+                (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
+            } else if bitrate_mode == 2 {
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = max_bitrate;
+                (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
+            } else {
+                av_opt_set((*codec_ctx).priv_data, CString::new("global_quality").unwrap().as_ptr(), CString::new("25").unwrap().as_ptr(), 0);
+            }
+
+            let preset_str = match preset {
+                0 => "veryfast",
+                1 => "faster",
+                2 => "fast",
+                3 => "medium",
+                4 => "slow",
+                5 => "slower",
+                _ => "veryslow",
+            };
+            av_opt_set(
+                (*codec_ctx).priv_data,
+                CString::new("preset").unwrap().as_ptr(),
+                CString::new(preset_str).unwrap().as_ptr(),
+                0,
+            );
         } else {
-            // Software (libaom / libvpx) / QSV / AMF fallbacks
+            // Software (libaom-av1 / libvpx-vp9 / libvpx)
             if bitrate_mode == 0 || bitrate_mode == 2 { // CBR or VBR
                 (*codec_ctx).bit_rate = bitrate;
                 if bitrate_mode == 0 {
@@ -325,8 +392,8 @@ impl FFmpegEncoder {
             }
         }
 
-        // Configure tier
-        if tier >= 0 && vcodec_name.contains("av1") {
+        // Configure tier (av1_amf does not expose a `tier` option)
+        if tier >= 0 && vcodec_name.contains("av1") && !vcodec_name.contains("amf") {
             let tier_str = match tier {
                 0 => Some("main"),
                 1 => Some("high"),
@@ -338,8 +405,6 @@ impl FFmpegEncoder {
                 av_opt_set((*codec_ctx).priv_data, t_opt.as_ptr(), t_val.as_ptr(), 0);
             }
         }
-
-        (*codec_ctx).time_base = (*stream).time_base;
 
         if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_GLOBALHEADER) != 0 {
             (*codec_ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
@@ -553,6 +618,7 @@ impl FFmpegEncoder {
             av_dict_set(&mut muxer_opts, opt_key.as_ptr(), opt_val.as_ptr(), 0);
         }
 
+        (*stream).time_base = (*codec_ctx).time_base;
         let write_header_res = avformat_write_header(fmt_ctx, &mut muxer_opts);
         av_dict_free(&mut muxer_opts);
 
@@ -562,8 +628,11 @@ impl FFmpegEncoder {
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
             }
             avcodec_free_context(&mut codec_ctx as *mut _);
+            if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0 {
+                avio_closep(&mut (*fmt_ctx).pb);
+            }
             avformat_free_context(fmt_ctx);
-            return Err("Failed to write header".into());
+            return Err(format!("Failed to write header ({})", write_header_res));
         }
 
         let src_fmt = if colorspace == 1 || colorspace == 2 {
