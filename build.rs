@@ -257,7 +257,7 @@ fn main() {
     let ffmpeg_features = if target_os == "windows" {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,nvcodec,amf,qsv]"
     } else if target_os == "macos" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,videotoolbox]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
     } else if target_os == "linux" {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,vaapi,vdpau]"
     } else {
