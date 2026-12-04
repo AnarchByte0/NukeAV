@@ -1,7 +1,7 @@
 use crate::ffmpeg_ffi::*;
 use std::sync::{Arc, Mutex, Condvar};
 use std::sync::mpsc::Sender;
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::thread::JoinHandle;
 
 #[derive(Clone)]
@@ -31,7 +31,7 @@ unsafe impl Send for FFmpegContext {}
 unsafe impl Sync for FFmpegContext {}
 
 pub struct CacheState {
-    pub frame_cache: Vec<CachedFrame>,
+    pub frame_cache: VecDeque<CachedFrame>,
     pub decoding_in_progress: HashSet<i32>,
 }
 
@@ -75,7 +75,6 @@ pub struct ImporterData {
     pub temp_bgra64_buffer: Mutex<Vec<u16>>,
     pub sws_cache: Mutex<Option<CachedSws>>,
     pub std_parms: *mut crate::imStdParms,
-    pub async_data_ptr: *mut std::ffi::c_void,
 }
 
 impl Drop for ImporterData {

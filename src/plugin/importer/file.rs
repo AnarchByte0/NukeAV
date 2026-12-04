@@ -5,7 +5,7 @@ use crate::ffmpeg_ffi::*;
 use crate::importer::types::*;
 use crate::utils::get_utf16_string;
 use std::sync::{Arc, Mutex, Condvar};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 
 pub unsafe extern "C" fn get_format(
     ctx: *mut AVCodecContext,
@@ -159,7 +159,10 @@ pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void,
     crate::log_debug!("Selected HW Decoder: {}", chosen_hw_name);
 
     if avcodec_open2(codec_ctx, codec, ptr::null_mut()) < 0 {
+        // Null out the hw_device_ctx reference in codec_ctx before freeing to avoid double-free
+        // since codec_ctx.hw_device_ctx holds a ref-counted copy from av_buffer_ref (line 155)
         if !hw_device_ctx.is_null() {
+            (*codec_ctx).hw_device_ctx = ptr::null_mut();
             av_buffer_unref(&mut hw_device_ctx);
         }
         avcodec_free_context(&mut codec_ctx);
@@ -269,7 +272,7 @@ pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void,
 
     let cache = Arc::new((
         Mutex::new(CacheState {
-            frame_cache: Vec::new(),
+            frame_cache: VecDeque::new(),
             decoding_in_progress: HashSet::new(),
         }),
         Condvar::new(),
@@ -301,7 +304,6 @@ pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void,
         temp_bgra64_buffer: Mutex::new(Vec::new()),
         sws_cache: Mutex::new(None),
         std_parms,
-        async_data_ptr: std::ptr::null_mut(),
     });
 
     let raw_data = Box::into_raw(importer_data);

@@ -72,7 +72,7 @@ pub fn worker_thread_loop(
                             ffmpeg.format_ctx,
                             video_stream_idx,
                             target_pts,
-                            AVSEEK_FLAG_BACKWARD as i32,
+                            (AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) as i32,
                         );
                         avcodec_flush_buffers(ffmpeg.codec_ctx);
                     }
@@ -117,10 +117,11 @@ pub fn worker_thread_loop(
                                     let mut cache_guard = cache.0.lock().unwrap();
                                     let limit = crate::utils::importer::get_dynamic_cache_size();
                                     if cache_guard.frame_cache.len() >= limit {
-                                        let mut oldest = cache_guard.frame_cache.remove(0);
-                                        av_frame_free(&mut oldest.frame);
+                                        if let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                            av_frame_free(&mut oldest.frame);
+                                        }
                                     }
-                                    cache_guard.frame_cache.push(CachedFrame {
+                                    cache_guard.frame_cache.push_back(CachedFrame {
                                         frame_number: requested_frame,
                                         frame: cloned,
                                     });
@@ -144,10 +145,11 @@ pub fn worker_thread_loop(
                                     let mut cache_guard = cache.0.lock().unwrap();
                                     let limit = crate::utils::importer::get_dynamic_cache_size();
                                     if cache_guard.frame_cache.len() >= limit {
-                                        let mut oldest = cache_guard.frame_cache.remove(0);
-                                        av_frame_free(&mut oldest.frame);
+                                        if let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                            av_frame_free(&mut oldest.frame);
+                                        }
                                     }
-                                    cache_guard.frame_cache.push(CachedFrame {
+                                    cache_guard.frame_cache.push_back(CachedFrame {
                                         frame_number: decoded_frame,
                                         frame: cloned,
                                     });
@@ -155,7 +157,7 @@ pub fn worker_thread_loop(
                                 let cloned_req = av_frame_clone(target_frame);
                                 if !cloned_req.is_null() {
                                     let mut cache_guard = cache.0.lock().unwrap();
-                                    cache_guard.frame_cache.push(CachedFrame {
+                                    cache_guard.frame_cache.push_back(CachedFrame {
                                         frame_number: requested_frame,
                                         frame: cloned_req,
                                     });
@@ -168,7 +170,7 @@ pub fn worker_thread_loop(
                             }
                         // EAGAIN is platform-dependent (Linux/Windows 11, macOS 35):
                         // always derive it from libc instead of hardcoding a value.
-                        } else if receive_res == -libc::EAGAIN || receive_res == -541478725 {
+                        } else if receive_res == -libc::EAGAIN {
                             if av_read_frame(ffmpeg.format_ctx, ffmpeg.packet) >= 0 {
                                 if (*ffmpeg.packet).stream_index == video_stream_idx {
                                     let send_res = avcodec_send_packet(ffmpeg.codec_ctx, ffmpeg.packet);
@@ -273,6 +275,15 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
     let target_pix_fmt = import_image.pixformat;
     let mut return_error = malUnknownError as prMALError;
 
+    // Use higher quality scaler for HDR formats (32f/16u = HDR paths)
+    let is_hdr_path = target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f
+        || target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_16u;
+    let sws_flag = if is_hdr_path {
+        SWS_BICUBIC as i32  // Higher quality for HDR
+    } else {
+        SWS_FAST_BILINEAR as i32  // Fast for SDR
+    };
+
     let run_sws = |dst_fmt: AVPixelFormat, dest_data: &mut [*mut u8; 4], dest_linesize: &mut [i32; 4]| -> bool {
         let params = SwsParams {
             src_w: (*target_frame).width,
@@ -300,7 +311,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
                 params.dst_w,
                 params.dst_h,
                 params.dst_fmt,
-                SWS_FAST_BILINEAR as i32,
+                sws_flag,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null(),
@@ -328,6 +339,14 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
     {
         let num_pixels = (import_image.dstWidth * import_image.dstHeight) as usize;
         let mut temp_buf = importer_data.temp_bgra64_buffer.lock().unwrap();
+        // Pre-allocate with capacity for max expected resolution (8K = 7680x4320 = 33M pixels)
+        // Cap at 8K to avoid excessive memory: 7680*4320*4 = 132M elements * 2 bytes = 264MB
+        const MAX_PIXELS: usize = 7680 * 4320;
+        let capacity = temp_buf.capacity();
+        let needed = (num_pixels * 4).min(MAX_PIXELS * 4);
+        if capacity < needed {
+            temp_buf.reserve(needed.saturating_sub(capacity));
+        }
         if temp_buf.len() < num_pixels * 4 {
             temp_buf.resize(num_pixels * 4, 0);
         }
@@ -337,7 +356,11 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
         let mut dest_data: [*mut u8; 4] = [dest_start as *mut u8, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
         let mut dest_linesize: [i32; 4] = [-(import_image.dstWidth * 8), 0, 0, 0];
 
-        if run_sws(AV_PIX_FMT_BGRA64LE, &mut dest_data, &mut dest_linesize) {
+        let sws_success = run_sws(AV_PIX_FMT_BGRA64LE, &mut dest_data, &mut dest_linesize);
+        drop(temp_buf); // Release mutable borrow before immutable borrow
+
+        if sws_success {
+            let temp_buf = importer_data.temp_bgra64_buffer.lock().unwrap();
             if target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f {
                 let dest_slice = core::slice::from_raw_parts_mut(import_image.pix as *mut f32, num_pixels * 4);
                 crate::plugin::shared::bgra64_to_f32(&temp_buf[..num_pixels * 4], dest_slice);

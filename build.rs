@@ -49,34 +49,70 @@ fn run_command_streaming(cmd_program: &Path, cmd_args: &[&str], current_dir: &Pa
 }
 
 fn main() {
+    // Get target info early
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
+    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
+
     // Ensure vcpkg binary cache directory exists if specified
     if let Ok(cache_dir) = env::var("VCPKG_DEFAULT_BINARY_CACHE") {
         let _ = fs::create_dir_all(cache_dir);
     }
 
-    // Auto-detect LLVM / libclang on Windows if not explicitly set
+    // Auto-detect LLVM / libclang if not explicitly set
     if env::var("LIBCLANG_PATH").is_err() {
-        for candidate in &[
-            r"C:\Program Files\LLVM\bin",
-            r"C:\Program Files (x86)\LLVM\bin",
-            r"C:\msys64\clang64\bin",
-            r"C:\msys64\mingw64\bin",
-        ] {
-            let candidate_path = Path::new(candidate);
-            if candidate_path.join("libclang.dll").exists() {
-                unsafe {
-                    env::set_var("LIBCLANG_PATH", candidate_path);
+        if target_os == "windows" {
+            for candidate in &[
+                r"C:\Program Files\LLVM\bin",
+                r"C:\Program Files (x86)\LLVM\bin",
+                r"C:\msys64\clang64\bin",
+                r"C:\msys64\mingw64\bin",
+            ] {
+                let candidate_path = Path::new(candidate);
+                if candidate_path.join("libclang.dll").exists() {
+                    unsafe {
+                        env::set_var("LIBCLANG_PATH", candidate_path);
+                    }
+                    break;
                 }
-                break;
+            }
+        } else if target_os == "macos" {
+            for candidate in &[
+                "/Library/Developer/CommandLineTools/usr/bin",
+                "/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/bin",
+                "/opt/homebrew/opt/llvm/bin",
+                "/usr/local/opt/llvm/bin",
+                "/usr/bin",
+            ] {
+                let candidate_path = Path::new(candidate);
+                if candidate_path.join("libclang.dylib").exists() || candidate_path.join("libclang.so").exists() {
+                    unsafe {
+                        env::set_var("LIBCLANG_PATH", candidate_path);
+                    }
+                    break;
+                }
+            }
+        } else {
+            // Linux
+            for candidate in &[
+                "/usr/lib/llvm-18/bin",
+                "/usr/lib/llvm-17/bin",
+                "/usr/lib/llvm-16/bin",
+                "/usr/lib/llvm-15/bin",
+                "/usr/bin",
+            ] {
+                let candidate_path = Path::new(candidate);
+                if candidate_path.join("libclang.so").exists() || candidate_path.join("libclang.so.18").exists() {
+                    unsafe {
+                        env::set_var("LIBCLANG_PATH", candidate_path);
+                    }
+                    break;
+                }
             }
         }
     }
 
     println!("cargo:rerun-if-changed=src/ffi/wrapper.hpp");
     
-    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap();
-
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     
@@ -143,14 +179,40 @@ fn main() {
             }
         }
     }
-    // Also include CRT / MinGW headers if present
-    for sys_inc in &[
-        r"C:\msys64\ucrt64\include",
-        r"C:\msys64\mingw64\include",
-    ] {
-        let p = Path::new(sys_inc);
-        if p.exists() {
-            builder = builder.clang_arg(format!("-isystem{}", p.display()));
+    // Also include system headers if present
+    if target_os == "windows" {
+        for sys_inc in &[
+            r"C:\msys64\ucrt64\include",
+            r"C:\msys64\mingw64\include",
+        ] {
+            let p = Path::new(sys_inc);
+            if p.exists() {
+                builder = builder.clang_arg(format!("-isystem{}", p.display()));
+            }
+        }
+    } else if target_os == "macos" {
+        // macOS SDK headers
+        for sys_inc in &[
+            "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include",
+            "/Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk/usr/include",
+            "/usr/local/include",
+            "/usr/include",
+        ] {
+            let p = Path::new(sys_inc);
+            if p.exists() {
+                builder = builder.clang_arg(format!("-isystem{}", p.display()));
+            }
+        }
+    } else {
+        // Linux
+        for sys_inc in &[
+            "/usr/include",
+            "/usr/local/include",
+        ] {
+            let p = Path::new(sys_inc);
+            if p.exists() {
+                builder = builder.clang_arg(format!("-isystem{}", p.display()));
+            }
         }
     }
 
@@ -182,12 +244,22 @@ fn main() {
         } else {
             "x64-osx"
         }
+    } else if target_os == "linux" {
+        if target_arch == "aarch64" {
+            "arm64-linux"
+        } else {
+            "x64-linux"
+        }
     } else {
         "x64-osx"
     };
 
     let ffmpeg_features = if target_os == "windows" {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,nvcodec,amf,qsv]"
+    } else if target_os == "macos" {
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,videotoolbox]"
+    } else if target_os == "linux" {
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,vaapi,vdpau]"
     } else {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
     };
@@ -209,7 +281,23 @@ fn main() {
                 .args(["/C", "bootstrap-vcpkg.bat"])
                 .current_dir(&vcpkg_dir)
                 .status().unwrap()
+        } else if target_os == "macos" {
+            // macOS: try sh first (bootstrap-vcpkg.sh), fall back to bash if needed
+            let sh_status = Command::new("sh")
+                .arg("bootstrap-vcpkg.sh")
+                .current_dir(&vcpkg_dir)
+                .status().unwrap();
+            if sh_status.success() {
+                sh_status
+            } else {
+                // Fall back to bash on macOS
+                Command::new("bash")
+                    .arg("bootstrap-vcpkg.sh")
+                    .current_dir(&vcpkg_dir)
+                    .status().unwrap()
+            }
         } else {
+            // Linux - use sh
             Command::new("sh")
                 .arg("bootstrap-vcpkg.sh")
                 .current_dir(&vcpkg_dir)
@@ -297,12 +385,15 @@ fn main() {
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
         println!("cargo:rustc-link-lib=framework=VideoToolbox");
+        println!("cargo:rustc-link-lib=framework=Metal");
         println!("cargo:rustc-link-lib=framework=AudioToolbox");
         println!("cargo:rustc-link-lib=framework=Security");
         println!("cargo:rustc-link-lib=framework=AppKit");
         println!("cargo:rustc-link-lib=iconv");
         println!("cargo:rustc-link-lib=bz2");
         println!("cargo:rustc-link-lib=z");
+        println!("cargo:rustc-link-lib=lzma");
+        println!("cargo:rustc-link-lib=zstd");
     }
 
 

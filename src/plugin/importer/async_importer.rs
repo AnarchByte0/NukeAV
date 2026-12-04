@@ -80,10 +80,8 @@ pub unsafe fn handle_create_async_importer(
     });
     let async_data_raw = Box::into_raw(async_data);
 
-    // Store back-pointer so aiGetFrame can reach AsyncImporterData
-    // from imSourceVideoRec.inPrivateData (which is ImporterData).
-    (&mut *(file_ref as *mut ImporterData)).async_data_ptr = async_data_raw as *mut c_void;
-
+    // Ownership is transferred to Premiere via outAsyncPrivateData.
+    // Do NOT store in ImporterData to avoid double-free/leak ambiguity.
     (*creation_rec).outAsyncEntry = Some(async_importer_entry);
     (*creation_rec).outAsyncPrivateData = async_data_raw as *mut c_void;
 
@@ -110,9 +108,12 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
                     let importer_data = &*(async_data.importer_data_ptr as *const ImporterData);
                     
                     let frame_time = (*request).inSourceRec.inFrameTime;
-                    const TICKS_PER_SEC: f64 = 254016000000.0;
-                    let time_sec = frame_time as f64 / TICKS_PER_SEC;
-                    let frame_number = (time_sec * async_data.fps).round() as i32;
+                    const TICKS_PER_SEC: i64 = 254016000000;
+                    // Use integer arithmetic to avoid precision loss on long timelines
+                    // fps is stored as f64 but we can convert to rational
+                    let fps_num = (async_data.fps * 1000.0).round() as i64;  // Store as milliframe precision
+                    let fps_den = 1000;
+                    let frame_number = ((frame_time * fps_num) / (fps_den * TICKS_PER_SEC)) as i32;
                     
                     let (lock, _cvar) = &*importer_data.cache;
                     let mut state = lock.lock().unwrap();
@@ -146,15 +147,10 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
     }
 
     // aiClose — free AsyncImporterData.
+    // Ownership is solely in outAsyncPrivateData; just drop it.
     if selector == aiClose as c_int {
         let async_data_ptr = param as *mut AsyncImporterData;
         if !async_data_ptr.is_null() {
-            let ad = &*async_data_ptr;
-            // Null out back-pointer in ImporterData.
-            if ad.importer_data_ptr != 0 {
-                let imp = &mut *(ad.importer_data_ptr as *mut ImporterData);
-                imp.async_data_ptr = ptr::null_mut();
-            }
             drop(Box::from_raw(async_data_ptr));
         }
         return aiNoError as prMALError;
@@ -202,9 +198,11 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
     let formats_ptr   = (*src_video).inFrameFormats;
 
     // Convert PrTime to a frame number (PrTime ticks = 254016000000 per second).
-    const TICKS_PER_SEC: f64 = 254016000000.0;
-    let time_sec      = frame_time as f64 / TICKS_PER_SEC;
-    let frame_number  = (time_sec * async_data.fps).round() as i32;
+    // Use integer arithmetic to avoid precision loss on long timelines.
+    const TICKS_PER_SEC: i64 = 254016000000;
+    let fps_num = (async_data.fps * 1000.0).round() as i64;
+    let fps_den = 1000;
+    let frame_number = ((frame_time * fps_num) / (fps_den * TICKS_PER_SEC)) as i32;
 
     crate::log_debug!(
         "handle_ai_get_frame: frame_time={}, frame_number={}, fps={}",
@@ -288,19 +286,12 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
 
     // -- Create a new PPix with the correct format and size -------------------
 
-    #[cfg(target_os = "windows")]
+    // Use i32 for all platforms to avoid overflow at 4K+ resolution
     let bounds = prRect {
         top:    0,
         left:   0,
         bottom: height,
         right:  width,
-    };
-    #[cfg(not(target_os = "windows"))]
-    let bounds = prRect {
-        top:    0,
-        left:   0,
-        bottom: height as i16,
-        right:  width as i16,
     };
 
     let create_ppix_fn = match ppix_creator.CreatePPix {
@@ -547,19 +538,12 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         }
     };
     
-    #[cfg(target_os = "windows")]
+    // Use i32 for all platforms to avoid overflow at 4K+ resolution
     let bounds = prRect {
         top: 0,
         left: 0,
         bottom: height,
         right: width,
-    };
-    #[cfg(not(target_os = "windows"))]
-    let bounds = prRect {
-        top: 0,
-        left: 0,
-        bottom: height as i16,
-        right: width as i16,
     };
     
     let create_ppix_fn = match ppix_creator.CreatePPix {

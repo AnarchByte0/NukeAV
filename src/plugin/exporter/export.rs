@@ -6,19 +6,11 @@ use crate::*;
 fn log_debug(msg: &str) {
     #[cfg(debug_assertions)]
     {
-        use std::fs::OpenOptions;
-        use std::io::Write;
         let time = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs_f64())
             .unwrap_or(0.0);
-        if let Ok(mut file) = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("NukeAV_debug.log"))
-        {
-            let _ = writeln!(file, "[{:.4}] {}", time, msg);
-        }
+        crate::log_debug!("[{:.4}] {}", time, msg);
     }
 }
 
@@ -318,7 +310,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 height = timeline_height;
                             }
 
-                            let fps = if ticks_per_frame > 0 { 254016000000.0 / (ticks_per_frame as f64) } else { 30.0 };
+                            // FPS as rational: fps = TICKS_PER_SEC / ticks_per_frame
+                            // Use integer arithmetic to avoid precision loss
+                            const TICKS_PER_SEC: i64 = 254016000000;
+                            let fps_num = TICKS_PER_SEC;
+                            let fps_den = if ticks_per_frame > 0 { ticks_per_frame as i64 } else { TICKS_PER_SEC / 30 };
+                            let fps = fps_num as f64 / fps_den as f64;
                             
                             // Get Platform Path
                             let mut path_len: csSDK_int32 = 0;

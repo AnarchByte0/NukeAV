@@ -9,17 +9,28 @@ pub use crate::ffi::ffmpeg as ffmpeg_ffi;
 
 use std::ffi::c_void;
 use std::os::raw::c_int;
+use std::sync::{OnceLock, Mutex, MutexGuard};
+
+static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
+
+fn get_log_file() -> MutexGuard<'static, Option<std::fs::File>> {
+    LOG_FILE.get_or_init(|| {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(std::env::temp_dir().join("NukeAV_debug.log"))
+            .ok();
+        Mutex::new(file)
+    }).lock().unwrap()
+}
 
 #[macro_export]
 macro_rules! log_debug {
     ($($arg:tt)*) => {
-        if let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("NukeAV_debug.log"))
-        {
-            use std::io::Write;
-            let _ = writeln!(file, $($arg)*);
+        let mut guard = crate::get_log_file();
+        if let Some(file) = guard.as_mut() {
+            let _ = std::io::Write::write_all(file, format!($($arg)*).as_bytes());
+            let _ = std::io::Write::write_all(file, b"\n");
         }
     };
 }

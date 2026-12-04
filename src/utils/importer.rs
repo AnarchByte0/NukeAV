@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -98,48 +99,51 @@ pub fn is_gpu_acceleration_enabled() -> bool {
 }
 
 pub fn get_dynamic_cache_size() -> usize {
-    let mut total_gb = 16; // default fallback
+    static CACHE_SIZE: OnceLock<usize> = OnceLock::new();
+    *CACHE_SIZE.get_or_init(|| {
+        let mut total_gb = 16; // default fallback
 
-    #[cfg(target_os = "windows")]
-    {
-        let mut mem_info = MEMORYSTATUSEX {
-            dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
-            dwMemoryLoad: 0,
-            ullTotalPhys: 0,
-            ullAvailPhys: 0,
-            ullTotalPageFile: 0,
-            ullAvailPageFile: 0,
-            ullTotalVirtual: 0,
-            ullAvailVirtual: 0,
-            ullAvailExtendedVirtual: 0,
-        };
-        if unsafe { GlobalMemoryStatusEx(&mut mem_info) } != 0 {
-            total_gb = mem_info.ullTotalPhys / (1024 * 1024 * 1024);
+        #[cfg(target_os = "windows")]
+        {
+            let mut mem_info = MEMORYSTATUSEX {
+                dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+                dwMemoryLoad: 0,
+                ullTotalPhys: 0,
+                ullAvailPhys: 0,
+                ullTotalPageFile: 0,
+                ullAvailPageFile: 0,
+                ullTotalVirtual: 0,
+                ullAvailVirtual: 0,
+                ullAvailExtendedVirtual: 0,
+            };
+            if unsafe { GlobalMemoryStatusEx(&mut mem_info) } != 0 {
+                total_gb = mem_info.ullTotalPhys / (1024 * 1024 * 1024);
+            }
         }
-    }
 
-    #[cfg(target_os = "macos")]
-    {
-        let mut mem: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        unsafe {
-            if let Ok(name) = std::ffi::CString::new("hw.memsize") {
-                if libc::sysctlbyname(name.as_ptr(), &mut mem as *mut u64 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0 {
-                    total_gb = mem / (1024 * 1024 * 1024);
+        #[cfg(target_os = "macos")]
+        {
+            let mut mem: u64 = 0;
+            let mut len = std::mem::size_of::<u64>();
+            unsafe {
+                if let Ok(name) = std::ffi::CString::new("hw.memsize") {
+                    if libc::sysctlbyname(name.as_ptr(), &mut mem as *mut u64 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0 {
+                        total_gb = mem / (1024 * 1024 * 1024);
+                    }
                 }
             }
         }
-    }
 
-    if total_gb < 8 {
-        4
-    } else if total_gb < 16 {
-        8
-    } else if total_gb < 32 {
-        16
-    } else {
-        32 // 32 GB or more: cache up to 32 frames for smooth scrubbing
-    }
+        if total_gb < 8 {
+            4
+        } else if total_gb < 16 {
+            8
+        } else if total_gb < 32 {
+            16
+        } else {
+            32 // 32 GB or more: cache up to 32 frames for smooth scrubbing
+        }
+    })
 }
 
 pub fn should_avoid_audio_conform() -> bool {

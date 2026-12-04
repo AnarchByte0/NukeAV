@@ -664,10 +664,17 @@ impl FFmpegEncoder {
             AV_PIX_FMT_BGRA
         };
 
+        // Use higher quality scaler for HDR (colorspace 1=Rec.2020 PQ, 2=Rec.2020 HLG)
+        let sws_flag = if colorspace == 1 || colorspace == 2 {
+            SWS_BICUBIC as i32
+        } else {
+            SWS_BILINEAR as i32
+        };
+
         let sws_ctx = sws_getContext(
             width, height, src_fmt,
             width, height, dst_fmt,
-            SWS_BILINEAR as i32, ptr::null_mut(), ptr::null_mut(), ptr::null()
+            sws_flag, ptr::null_mut(), ptr::null_mut(), ptr::null()
         );
 
         let frame = av_frame_alloc();
@@ -822,7 +829,15 @@ impl FFmpegEncoder {
             return Err(format!("Audio resampling failed: {}", converted));
         }
 
+        // Prevent unbounded audio buffer growth: cap at 2 seconds of audio (96000 samples at 48kHz)
+        const MAX_BUFFER_SAMPLES: usize = 96000;
         for ch in 0..self.audio_channels as usize {
+            let new_len = self.audio_buffer[ch].len() + converted as usize;
+            if new_len > MAX_BUFFER_SAMPLES {
+                // Drop oldest samples to make room
+                let drop_count = new_len - MAX_BUFFER_SAMPLES;
+                self.audio_buffer[ch].drain(0..drop_count);
+            }
             self.audio_buffer[ch].extend_from_slice(&out_buffers[ch][..converted as usize]);
         }
 
