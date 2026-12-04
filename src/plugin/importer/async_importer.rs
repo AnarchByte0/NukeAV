@@ -283,7 +283,15 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
 
     // -- Create a new PPix with the correct format and size -------------------
 
-    // Use i32 for all platforms to avoid overflow at 4K+ resolution
+    // macOS Adobe SDK uses i16 for bottom/right, Windows uses i32
+    #[cfg(target_os = "macos")]
+    let bounds = prRect {
+        top:    0,
+        left:   0,
+        bottom: height as i16,
+        right:  width as i16,
+    };
+    #[cfg(not(target_os = "macos"))]
     let bounds = prRect {
         top:    0,
         left:   0,
@@ -536,7 +544,15 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         }
     };
     
-    // Use i32 for all platforms to avoid overflow at 4K+ resolution
+    // macOS Adobe SDK uses i16 for bottom/right, Windows uses i32
+    #[cfg(target_os = "macos")]
+    let bounds = prRect {
+        top: 0,
+        left: 0,
+        bottom: height as i16,
+        right: width as i16,
+    };
+    #[cfg(not(target_os = "macos"))]
     let bounds = prRect {
         top: 0,
         left: 0,
