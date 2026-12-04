@@ -283,20 +283,20 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
 
     // -- Create a new PPix with the correct format and size -------------------
 
-    // macOS Adobe SDK uses i16 for bottom/right, Windows uses i32
-    #[cfg(target_os = "macos")]
-    let bounds = prRect {
-        top:    0,
-        left:   0,
-        bottom: height as i16,
-        right:  width as i16,
-    };
-    #[cfg(not(target_os = "macos"))]
+    // Windows Adobe SDK uses i32 for bottom/right, non-Windows (macOS/Linux) uses i16
+    #[cfg(target_os = "windows")]
     let bounds = prRect {
         top:    0,
         left:   0,
         bottom: height,
         right:  width,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let bounds = prRect {
+        top:    0,
+        left:   0,
+        bottom: height as i16,
+        right:  width as i16,
     };
 
     let create_ppix_fn = match ppix_creator.CreatePPix {
@@ -544,20 +544,20 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         }
     };
     
-    // macOS Adobe SDK uses i16 for bottom/right, Windows uses i32
-    #[cfg(target_os = "macos")]
-    let bounds = prRect {
-        top: 0,
-        left: 0,
-        bottom: height as i16,
-        right: width as i16,
-    };
-    #[cfg(not(target_os = "macos"))]
+    // Windows Adobe SDK uses i32 for bottom/right, non-Windows (macOS/Linux) uses i16
+    #[cfg(target_os = "windows")]
     let bounds = prRect {
         top: 0,
         left: 0,
         bottom: height,
         right: width,
+    };
+    #[cfg(not(target_os = "windows"))]
+    let bounds = prRect {
+        top: 0,
+        left: 0,
+        bottom: height as i16,
+        right: width as i16,
     };
     
     let create_ppix_fn = match ppix_creator.CreatePPix {
