@@ -257,11 +257,13 @@ fn main() {
     let ffmpeg_features = if target_os == "windows" {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,nvcodec,amf,qsv]"
     } else if target_os == "macos" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,zstd]"
+        // NOTE: vcpkg ffmpeg port has no `zstd`/`videotoolbox` features;
+        // VideoToolbox is enabled by the port itself on macOS.
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
     } else if target_os == "linux" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,vaapi,vdpau,zstd]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,vaapi,vdpau]"
     } else {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,zstd]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
     };
 
     let skip_ffmpeg_build = env::var("SKIP_FFMPEG_BUILD").is_ok();
@@ -392,8 +394,8 @@ fn main() {
         println!("cargo:rustc-link-lib=iconv");
         println!("cargo:rustc-link-lib=bz2");
         println!("cargo:rustc-link-lib=z");
-        println!("cargo:rustc-link-lib=lzma");
-        println!("cargo:rustc-link-lib=zstd");
+        // NOTE: do NOT link lzma/zstd on macOS — they are not system libs and
+        // vcpkg's ffmpeg build for arm64-osx does not require them.
     }
 
 
