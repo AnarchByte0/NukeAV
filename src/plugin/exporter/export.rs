@@ -2,6 +2,13 @@
 use std::os::raw::c_char;
 use crate::*;
 
+// Export format FourCC codes
+const FOURCC_AV1: u32 = u32::from_be_bytes(*b"NukA");
+const FOURCC_VP9: u32 = u32::from_be_bytes(*b"Nuk9");
+const FOURCC_VP8: u32 = u32::from_be_bytes(*b"NukP"); // Default fallback
+const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
+const MULTIPASS_HARDWARE_PASSES: i32 = 1;
+
 #[allow(unused_variables)]
 fn log_debug(msg: &str) {
     #[cfg(debug_assertions)]
@@ -110,9 +117,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             
                             // Get Parameters for FFmpeg
                             let mut val: exParamValues = core::mem::zeroed();
-                            let codec_choice = if export_rec.fileType == u32::from_be_bytes(*b"NukA") {
+                            let codec_choice = if export_rec.fileType == FOURCC_AV1 {
                                 0 // AV1
-                            } else if export_rec.fileType == u32::from_be_bytes(*b"Nuk9") {
+                            } else if export_rec.fileType == FOURCC_VP9 {
                                 1 // VP9
                             } else {
                                 2 // VP8
@@ -343,7 +350,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                             if pass_num == 1 && selected_vcodec.is_none() {
                                                 for &candidate in vcodec_candidates {
                                                     let cand_is_hw = candidate.contains("nvenc") || candidate.contains("amf") || candidate.contains("qsv");
-                                                    let cand_passes = if multipass > 0 && !cand_is_hw { 2 } else { 1 };
+                                                    let cand_passes = if multipass > 0 && !cand_is_hw { MULTIPASS_SOFTWARE_PASSES } else { MULTIPASS_HARDWARE_PASSES };
                                                     let encoder_pass = if cand_passes > 1 { pass_num } else { 0 };
                                                     let enable_audio_this_pass = audio_render_initialized && multiplexer_choice != 2 && (pass_num == cand_passes);
                                                     log_debug(&format!("Trying video encoder: {}", candidate));

@@ -4,7 +4,8 @@ use crate::*;
 use crate::ffmpeg_ffi::*;
 use crate::importer::types::ImporterData;
 
-pub const AV_NOPTS_VALUE: i64 = i64::MIN;
+// AV_NOPTS_VALUE = INT64_MIN (i64::MIN) per FFmpeg definition
+const AV_NOPTS_VALUE: i64 = i64::MIN;
 
 pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> prMALError {
     let file_ref = param1;

@@ -4,8 +4,16 @@ use crate::*;
 use crate::ffmpeg_ffi::*;
 use crate::importer::types::{ImporterData, CachedFrame, WorkerCommand, CacheState, FFmpegContext, SwsParams, CachedSws};
 use std::sync::{Arc, Mutex, Condvar};
+use std::time::Duration;
 
-pub const AV_NOPTS_VALUE: i64 = i64::MIN;
+// Constants for decoding logic
+const SEEK_THRESHOLD_FRAMES: i32 = 10;          // Frames ahead before seeking
+const MAX_DECODE_ATTEMPTS: i32 = 1000;          // Max decode loop iterations
+const CONDVAR_TIMEOUT_SECS: u64 = 5;            // Condvar wait timeout
+
+// AV_NOPTS_VALUE = INT64_MIN (i64::MIN) per FFmpeg definition
+// Not exposed by bindgen, so we define it locally with the correct value
+const AV_NOPTS_VALUE: i64 = i64::MIN;
 
 fn pts_to_frame(pts: i64, start_time: i64, time_base: AVRational, avg_frame_rate: AVRational) -> i32 {
     let pts_offset = if start_time != AV_NOPTS_VALUE {
@@ -65,8 +73,8 @@ pub fn worker_thread_loop(
                     }
                     let target_pts = base_pts;
 
-                    // Only seek if going backwards or jumping forward by more than 10 frames
-                    let needs_seek = requested_frame < last_decoded_frame || requested_frame > last_decoded_frame + 10;
+                    // Only seek if going backwards or jumping forward by more than SEEK_THRESHOLD_FRAMES
+                    let needs_seek = requested_frame < last_decoded_frame || requested_frame > last_decoded_frame + SEEK_THRESHOLD_FRAMES;
                     if needs_seek {
                         av_seek_frame(
                             ffmpeg.format_ctx,
@@ -113,19 +121,24 @@ pub fn worker_thread_loop(
 
                             if decoded_frame == requested_frame {
                                 let cloned = av_frame_clone(target_frame);
-                                if !cloned.is_null() {
-                                    let mut cache_guard = cache.0.lock().unwrap();
-                                    let limit = crate::utils::importer::get_dynamic_cache_size();
-                                    if cache_guard.frame_cache.len() >= limit {
-                                        if let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
-                                            av_frame_free(&mut oldest.frame);
-                                        }
+                                if cloned.is_null() {
+                                    crate::log_debug!("handle_import_image: av_frame_clone failed for frame={}", requested_frame);
+                                    if !sw_frame.is_null() {
+                                        av_frame_free(&mut sw_frame);
                                     }
-                                    cache_guard.frame_cache.push_back(CachedFrame {
-                                        frame_number: requested_frame,
-                                        frame: cloned,
-                                    });
+                                    break;
                                 }
+                                let mut cache_guard = cache.0.lock().unwrap();
+                                let limit = crate::utils::importer::get_dynamic_cache_size();
+                                if cache_guard.frame_cache.len() >= limit {
+                                    if let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                        av_frame_free(&mut oldest.frame);
+                                    }
+                                }
+                                cache_guard.frame_cache.push_back(CachedFrame {
+                                    frame_number: requested_frame,
+                                    frame: cloned,
+                                });
                                 last_decoded_frame = requested_frame;
                                 if !sw_frame.is_null() {
                                     av_frame_free(&mut sw_frame);
@@ -141,7 +154,9 @@ pub fn worker_thread_loop(
                             if decoded_frame > requested_frame {
                                 // missed frame: cache both the future frame and satisfy the current request using it
                                 let cloned = av_frame_clone(target_frame);
-                                if !cloned.is_null() {
+                                if cloned.is_null() {
+                                    crate::log_debug!("handle_import_image: av_frame_clone failed for decoded_frame={}", decoded_frame);
+                                } else {
                                     let mut cache_guard = cache.0.lock().unwrap();
                                     let limit = crate::utils::importer::get_dynamic_cache_size();
                                     if cache_guard.frame_cache.len() >= limit {
@@ -155,7 +170,9 @@ pub fn worker_thread_loop(
                                     });
                                 }
                                 let cloned_req = av_frame_clone(target_frame);
-                                if !cloned_req.is_null() {
+                                if cloned_req.is_null() {
+                                    crate::log_debug!("handle_import_image: av_frame_clone failed for requested_frame={}", requested_frame);
+                                } else {
                                     let mut cache_guard = cache.0.lock().unwrap();
                                     cache_guard.frame_cache.push_back(CachedFrame {
                                         frame_number: requested_frame,
@@ -192,7 +209,7 @@ pub fn worker_thread_loop(
                         }
 
                         decode_attempts += 1;
-                        if decode_attempts > 1000 {
+                        if decode_attempts > MAX_DECODE_ATTEMPTS {
                             break;
                         }
                     }
@@ -243,6 +260,9 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
         for entry in &state.frame_cache {
             if entry.frame_number == requested_frame {
                 target_frame = av_frame_clone(entry.frame);
+                if target_frame.is_null() {
+                    crate::log_debug!("handle_import_image: av_frame_clone failed for cached frame={}", requested_frame);
+                }
                 break;
             }
         }
@@ -254,12 +274,20 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
             }
 
             while state.decoding_in_progress.contains(&requested_frame) && !state.frame_cache.iter().any(|f| f.frame_number == requested_frame) {
-                state = cvar.wait(state).unwrap();
+                let (new_state, timeout_result) = cvar.wait_timeout(state, Duration::from_secs(CONDVAR_TIMEOUT_SECS)).unwrap();
+                if timeout_result.timed_out() {
+                    crate::log_debug!("handle_import_image: timeout waiting for frame={}", requested_frame);
+                    return malUnknownError as prMALError;
+                }
+                state = new_state;
             }
 
             for entry in &state.frame_cache {
                 if entry.frame_number == requested_frame {
                     target_frame = av_frame_clone(entry.frame);
+                    if target_frame.is_null() {
+                        crate::log_debug!("handle_import_image: av_frame_clone failed for decoded frame={}", requested_frame);
+                    }
                     break;
                 }
             }

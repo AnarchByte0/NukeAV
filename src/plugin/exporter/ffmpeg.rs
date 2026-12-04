@@ -144,6 +144,7 @@ impl FFmpegEncoder {
         }
 
         // GOP / Keyframe distance (UI default is 33.0, representing frames, not seconds. If value is very small like <= 5, it might be treated as seconds)
+        const DEFAULT_GOP_SIZE: i32 = 250;
         if gop_size > 0 {
             if gop_size <= 5 {
                 (*codec_ctx).gop_size = gop_size * fps;
@@ -151,7 +152,7 @@ impl FFmpegEncoder {
                 (*codec_ctx).gop_size = gop_size;
             }
         } else {
-            (*codec_ctx).gop_size = 250; // auto fallback
+            (*codec_ctx).gop_size = DEFAULT_GOP_SIZE; // auto fallback
         }
 
         // B-Frames (only enable for encoders that support B-frames in this pipeline)
@@ -676,6 +677,9 @@ impl FFmpegEncoder {
             width, height, dst_fmt,
             sws_flag, ptr::null_mut(), ptr::null_mut(), ptr::null()
         );
+        if sws_ctx.is_null() {
+            return Err(format!("sws_getContext failed: unsupported conversion {} -> {}", src_fmt, dst_fmt));
+        }
 
         let frame = av_frame_alloc();
         (*frame).format = dst_fmt as i32;
