@@ -257,11 +257,11 @@ fn main() {
     let ffmpeg_features = if target_os == "windows" {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,nvcodec,amf,qsv]"
     } else if target_os == "macos" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,zstd]"
     } else if target_os == "linux" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,vaapi,vdpau]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,vaapi,vdpau,zstd]"
     } else {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,zstd]"
     };
 
     let skip_ffmpeg_build = env::var("SKIP_FFMPEG_BUILD").is_ok();
