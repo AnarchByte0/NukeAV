@@ -17,7 +17,9 @@ pub struct AsyncImporterData {
     /// Video width, height, fps captured at open time.
     pub vid_width: i32,
     pub vid_height: i32,
-    pub fps: f64,
+    /// FPS as rational (numerator, denominator) for precise integer arithmetic
+    pub fps_num: i64,
+    pub fps_den: i64,
 }
 
 unsafe impl Send for AsyncImporterData {}
@@ -48,7 +50,7 @@ pub unsafe fn handle_create_async_importer(
 
     let importer_data = &*(file_ref as *mut ImporterData);
 
-    let (vid_width, vid_height, fps) = {
+    let (vid_width, vid_height, fps_num, fps_den) = {
         let ffmpeg = importer_data.ffmpeg.lock().unwrap();
         let codec_ctx = ffmpeg.codec_ctx;
         let stream = *(*ffmpeg.format_ctx)
@@ -57,12 +59,11 @@ pub unsafe fn handle_create_async_importer(
         let w = if !codec_ctx.is_null() { (*codec_ctx).width  } else { 1920 };
         let h = if !codec_ctx.is_null() { (*codec_ctx).height } else { 1080 };
         let rate = (*stream).avg_frame_rate;
-        let f = if rate.den > 0 && rate.num > 0 {
-            rate.num as f64 / rate.den as f64
+        if rate.den > 0 && rate.num > 0 {
+            (w, h, rate.num as i64, rate.den as i64)
         } else {
-            24.0
-        };
-        (w, h, f)
+            (w, h, 24000, 1000) // 24 fps default
+        }
     };
 
     let pi_suites: usize = if !std_parms.is_null() {
@@ -76,7 +77,8 @@ pub unsafe fn handle_create_async_importer(
         pi_suites,
         vid_width,
         vid_height,
-        fps,
+        fps_num,
+        fps_den,
     });
     let async_data_raw = Box::into_raw(async_data);
 
@@ -109,11 +111,7 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
                     
                     let frame_time = (*request).inSourceRec.inFrameTime;
                     const TICKS_PER_SEC: i64 = 254016000000;
-                    // Use integer arithmetic to avoid precision loss on long timelines
-                    // fps is stored as f64 but we can convert to rational
-                    let fps_num = (async_data.fps * 1000.0).round() as i64;  // Store as milliframe precision
-                    let fps_den = 1000;
-                    let frame_number = ((frame_time * fps_num) / (fps_den * TICKS_PER_SEC)) as i32;
+                    let frame_number = ((frame_time * async_data.fps_num) / (async_data.fps_den * TICKS_PER_SEC)) as i32;
                     
                     let (lock, _cvar) = &*importer_data.cache;
                     let mut state = lock.lock().unwrap();
@@ -200,15 +198,14 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
     // Convert PrTime to a frame number (PrTime ticks = 254016000000 per second).
     // Use integer arithmetic to avoid precision loss on long timelines.
     const TICKS_PER_SEC: i64 = 254016000000;
-    let fps_num = (async_data.fps * 1000.0).round() as i64;
-    let fps_den = 1000;
-    let frame_number = ((frame_time * fps_num) / (fps_den * TICKS_PER_SEC)) as i32;
+    let frame_number = ((frame_time * async_data.fps_num) / (async_data.fps_den * TICKS_PER_SEC)) as i32;
 
     crate::log_debug!(
-        "handle_ai_get_frame: frame_time={}, frame_number={}, fps={}",
+        "handle_ai_get_frame: frame_time={}, frame_number={}, fps={}/{}",
         frame_time,
         frame_number,
-        async_data.fps
+        async_data.fps_num,
+        async_data.fps_den
     );
 
     // Choose pixel format & size — prefer BGRA_4444_32f (HDR float), fall back to 8u.
@@ -448,20 +445,21 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
     let num_formats = (*src_video).inNumFrameFormats;
     let formats_ptr = (*src_video).inFrameFormats;
     
-    let fps = {
+    // FPS as rational to avoid float precision issues
+    let (fps_num, fps_den) = {
         let ffmpeg = (*importer_data).ffmpeg.lock().unwrap();
         let stream = *(*ffmpeg.format_ctx).streams.add((*importer_data).video_stream_idx as usize);
         let rate = (*stream).avg_frame_rate;
         if rate.den > 0 && rate.num > 0 {
-            rate.num as f64 / rate.den as f64
+            (rate.num as i64, rate.den as i64)
         } else {
-            24.0
+            (24000, 1000) // 24 fps default
         }
     };
     
-    const TICKS_PER_SEC: f64 = 254016000000.0;
-    let time_sec = frame_time as f64 / TICKS_PER_SEC;
-    let frame_number = (time_sec * fps).round() as i32;
+    // Integer arithmetic for PrTime to frame conversion
+    const TICKS_PER_SEC: i64 = 254016000000;
+    let frame_number = ((frame_time * fps_num) / (fps_den * TICKS_PER_SEC)) as i32;
     
     let mut chosen_fmt = PrPixelFormat_PrPixelFormat_BGRA_4444_8u;
     let mut chosen_width = 1920;

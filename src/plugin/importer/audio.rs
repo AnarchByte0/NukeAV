@@ -55,7 +55,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
             ffmpeg.audio_format_ctx,
             importer_data.audio_stream_idx,
             target_pts,
-            AVSEEK_FLAG_BACKWARD as i32,
+            (AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) as i32,
         );
         avcodec_flush_buffers(ffmpeg.audio_codec_ctx);
 
