@@ -1,7 +1,9 @@
-﻿name: Rust CI & Release Build
+name: Rust CI & Release Build
 
 on:
   push:
+    branches:
+      - codex/verify-3.0.6
     tags:
       - "v*"
 
@@ -21,10 +23,10 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Cache vcpkg
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: |
           target/vcpkg
@@ -34,7 +36,7 @@ jobs:
           ${{ runner.os }}-vcpkg-
 
     - name: Cache vcpkg binary cache
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
         key: ${{ runner.os }}-vcpkg-binaries-${{ hashFiles('Cargo.lock', 'build.rs') }}
@@ -66,7 +68,7 @@ jobs:
         fi
 
     - name: Build plugin in Release Mode
-      run: cargo build --release
+      run: cargo build --release --locked
 
     - name: Package Release Artifact
       shell: bash
@@ -76,7 +78,7 @@ jobs:
         echo "Artifact prepared at output/NukeAV.prm"
 
     - name: Upload Windows Build Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: NukeAV-Windows-Artifact
         path: output/NukeAV.prm
@@ -89,10 +91,10 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Cache vcpkg
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: |
           target/vcpkg
@@ -102,7 +104,7 @@ jobs:
           ${{ runner.os }}-vcpkg-
 
     - name: Cache vcpkg binary cache
-      uses: actions/cache@v4
+      uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
         key: ${{ runner.os }}-vcpkg-binaries-${{ hashFiles('Cargo.toml', 'build.rs') }}
@@ -114,7 +116,11 @@ jobs:
 
     - name: Install System Dependencies (macOS)
       run: |
-        brew install cmake ninja nasm
+        for tool in cmake ninja nasm; do
+          if ! command -v "$tool" >/dev/null; then
+            brew install "$tool"
+          fi
+        done
 
     - name: Download Adobe Premiere Pro SDK (macOS)
       shell: bash
@@ -135,13 +141,17 @@ jobs:
         fi
 
     - name: Build plugin in Release Mode (macOS)
-      run: cargo build --release
+      run: cargo build --release --locked
 
     - name: Parse cargo version
       id: get_version
       shell: bash
       run: |
         VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+        if [[ "$GITHUB_REF" == refs/tags/* && "v$VERSION" != "$GITHUB_REF_NAME" ]]; then
+          echo "::error::Cargo version $VERSION does not match release tag $GITHUB_REF_NAME"
+          exit 1
+        fi
         echo "version=$VERSION" >> $GITHUB_OUTPUT
 
     - name: Package macOS Bundle
@@ -186,7 +196,7 @@ jobs:
         echo "Zipped bundle at output/NukeAV-macOS.zip"
 
     - name: Upload macOS Build Artifact
-      uses: actions/upload-artifact@v4
+      uses: actions/upload-artifact@v7
       with:
         name: NukeAV-macOS-Artifact
         path: output/NukeAV-macOS.zip
@@ -206,7 +216,7 @@ jobs:
 
     steps:
     - name: Checkout repository
-      uses: actions/checkout@v4
+      uses: actions/checkout@v5
 
     - name: Parse version from tag
       id: get_version
@@ -215,13 +225,13 @@ jobs:
         echo "version=$VERSION" >> $GITHUB_OUTPUT
 
     - name: Download Windows artifact
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v7
       with:
         name: NukeAV-Windows-Artifact
         path: release-assets/windows
 
     - name: Download macOS artifact
-      uses: actions/download-artifact@v4
+      uses: actions/download-artifact@v7
       with:
         name: NukeAV-macOS-Artifact
         path: release-assets/macos
@@ -233,7 +243,7 @@ jobs:
         mv release-assets/macos/NukeAV-macOS.zip    release-assets/NukeAV-${VERSION}-macOS.zip
 
     - name: Create GitHub Release
-      uses: softprops/action-gh-release@v2
+      uses: softprops/action-gh-release@v3
       with:
         name: "NukeAV ${{ steps.get_version.outputs.version }}"
         tag_name: ${{ github.ref_name }}

@@ -28,7 +28,7 @@ fn run_command_streaming(cmd_program: &Path, cmd_args: &[&str], current_dir: &Pa
     use std::io::{BufRead, BufReader};
     use std::process::Stdio;
 
-    println!("cargo:warning=Running: {} {}", cmd_program.display(), cmd_args.join(" "));
+    eprintln!("Running: {} {}", cmd_program.display(), cmd_args.join(" "));
 
     let mut child = Command::new(cmd_program)
         .args(cmd_args)
@@ -41,7 +41,7 @@ fn run_command_streaming(cmd_program: &Path, cmd_args: &[&str], current_dir: &Pa
     if let Some(stdout) = child.stdout.take() {
         let reader = BufReader::new(stdout);
         for l in reader.lines().map_while(Result::ok) {
-            println!("cargo:warning={}", l);
+            eprintln!("{l}");
         }
     }
 
@@ -237,7 +237,8 @@ fn main() {
     };
     
     let triplet = if target_os == "windows" {
-        "x64-windows-static"
+        // Keep FFmpeg static and use the same MSVC runtime as Rust.
+        "x64-windows-static-md"
     } else if target_os == "macos" {
         if target_arch == "aarch64" {
             "arm64-osx"
@@ -269,9 +270,9 @@ fn main() {
     let skip_ffmpeg_build = env::var("SKIP_FFMPEG_BUILD").is_ok();
 
     if skip_ffmpeg_build {
-        println!("cargo:warning=SKIP_FFMPEG_BUILD is set. Skipping vcpkg compilation.");
+        eprintln!("SKIP_FFMPEG_BUILD is set. Skipping vcpkg compilation.");
     } else if !vcpkg_dir.exists() {
-        println!("cargo:warning=Cloning vcpkg and compiling FFmpeg from source. This will take 15-40 minutes!");
+        eprintln!("Cloning vcpkg and compiling FFmpeg from source. This will take 15-40 minutes!");
         
         let status = Command::new("git")
             .args(["clone", "https://github.com/microsoft/vcpkg.git", vcpkg_dir.to_str().unwrap()])
@@ -329,7 +330,7 @@ fn main() {
         }
     } else if env::var("SKIP_FFMPEG_UPDATE").is_err() {
         // --- AUTOMATIC FFMPEG UPDATE ---
-        println!("cargo:warning=Checking for FFmpeg updates in vcpkg...");
+        eprintln!("Checking for FFmpeg updates in vcpkg...");
         
         let _ = Command::new("git")
             .args(["checkout", "--", "ports/ffmpeg/portfile.cmake"])
@@ -350,7 +351,7 @@ fn main() {
                 vcpkg_dir.join("vcpkg")
             };
 
-            let _ = run_command_streaming(
+            let status = run_command_streaming(
                 &vcpkg_binary,
                 &[
                     "install",
@@ -358,6 +359,11 @@ fn main() {
                 ],
                 &vcpkg_dir
             );
+            if !status.success() {
+                println!("cargo:warning=Could not update FFmpeg; checking the existing installation.");
+            }
+        } else {
+            println!("cargo:warning=Could not update vcpkg; using the existing FFmpeg installation.");
         }
     }
 
