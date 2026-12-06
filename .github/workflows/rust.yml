@@ -13,6 +13,9 @@ env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
+  SKIP_FFMPEG_UPDATE: "1"
+  # Bump to v2 when you want to rebuild FFmpeg from scratch
+  VCPKG_CACHE_VERSION: "v1"
 
 jobs:
   build-windows:
@@ -29,7 +32,7 @@ jobs:
         path: |
           target/vcpkg
           target/release/build
-        key: ${{ runner.os }}-vcpkg-${{ hashFiles('Cargo.lock', 'build.rs') }}
+        key: ${{ runner.os }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}
         restore-keys: |
           ${{ runner.os }}-vcpkg-
 
@@ -37,12 +40,15 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
-        key: ${{ runner.os }}-vcpkg-binaries-${{ hashFiles('Cargo.lock', 'build.rs') }}
+        key: ${{ runner.os }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
         restore-keys: |
           ${{ runner.os }}-vcpkg-binaries-
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Rust crates
+      uses: Swatinem/rust-cache@v2
 
     - name: Set up MSVC & CMake
       uses: aseprite/get-ninja@main
@@ -97,7 +103,7 @@ jobs:
         path: |
           target/vcpkg
           target/release/build
-        key: ${{ runner.os }}-vcpkg-${{ hashFiles('Cargo.toml', 'build.rs') }}
+        key: ${{ runner.os }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}
         restore-keys: |
           ${{ runner.os }}-vcpkg-
 
@@ -105,12 +111,15 @@ jobs:
       uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
-        key: ${{ runner.os }}-vcpkg-binaries-${{ hashFiles('Cargo.toml', 'build.rs') }}
+        key: ${{ runner.os }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
         restore-keys: |
           ${{ runner.os }}-vcpkg-binaries-
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
+
+    - name: Cache Rust crates
+      uses: Swatinem/rust-cache@v2
 
     - name: Install System Dependencies (macOS)
       run: |
