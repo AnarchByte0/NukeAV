@@ -1,11 +1,12 @@
 ﻿# NukeAV 🚀
 
 [![Latest Release](https://img.shields.io/github/v/release/AnarchByte0/NukeAV?style=for-the-badge&color=blue)](https://github.com/AnarchByte0/NukeAV/releases/latest)
+[![Premiere Pro](https://img.shields.io/badge/Premiere%20Pro-2024%2B-9999FF?style=for-the-badge)](#installation-)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS-lightgrey?style=for-the-badge)](#installation-)
 [![Ko-Fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/anarchbyte)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/anarchbyte)
 
-**Native AV1, VP8, and VP9 importer & exporter plugin for Adobe Premiere Pro — written in Rust and powered by statically linked FFmpeg.**
+**Native AV1, VP8, and VP9 importer & exporter plugin for Adobe Premiere Pro (2024, 2025, 2026, 2027+) — written in Rust and powered by statically linked FFmpeg.**
 
 Drop `.mkv`, `.webm`, `.mp4`, or `.mov` files with AV1/VP8/VP9 straight onto your Premiere Pro timeline without transcoding, and export back out with hardware acceleration (NVENC, AMF, QSV) or high-quality software encoders.
 
@@ -82,11 +83,8 @@ If you want to compile NukeAV yourself:
 
 ### Adobe Premiere Pro C++ SDK
 Because Adobe's SDK headers are proprietary, they are not included in this repository:
-1. Download the **Premiere Pro C++ SDK** (26.0+) from the Adobe Developer Console.
-2. Place the archive or extracted SDK folder into `sdk/`:
-   * Windows: `sdk/Premiere Pro 26.0 C++ SDK Windows.zip`
-   * macOS: `sdk/Premiere Pro 26.0 C++ SDK Mac.zip`
-   * Or point `ADOBE_SDK_DIR` directly to the SDK's `Examples/Headers` directory.
+1. Download the **Premiere Pro C++ SDK** (**24.0+** recommended for Premiere Pro 2024–2027+ compatibility) from the [Adobe Developer Portal](https://developer.adobe.com/premiere-pro/).
+2. Place the `.zip` archive (or extracted SDK folder) into `sdk/`, or point `ADOBE_SDK_DIR` directly to the SDK's `Examples/Headers` directory.
 
 ### Compile & Package
 ```bash

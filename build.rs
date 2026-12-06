@@ -117,20 +117,30 @@ fn main() {
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
     
     // 1. Setup Adobe SDK (Find Windows or Mac SDK zip file or existing directory)
-    // The SDK version rotates (26.0, 27.0, ...): locate the
-    // "Premiere Pro <version> C++ SDK" root wherever it sits instead of
-    // hardcoding one version.
-    let find_sdk_headers = |base: &Path| -> Option<PathBuf> {
-        for entry in fs::read_dir(base).ok()? {
-            let p = entry.ok()?.path();
-            if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("Premiere Pro") && name.ends_with("C++ SDK") {
-                    return Some(p.join("Examples").join("Headers"));
+    // Recursively locate the SDK's `Headers` directory (containing `PrSDKImport.h`)
+    // so any SDK version/layout (24.0, 26.0, 27.0, spaces or underscores, nested folders) works.
+    fn find_sdk_headers(base: &Path) -> Option<PathBuf> {
+        if !base.exists() {
+            return None;
+        }
+        if base.join("PrSDKImport.h").exists() {
+            return Some(base.to_path_buf());
+        }
+        for entry in fs::read_dir(base).ok()?.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                    if name == "__MACOSX" {
+                        continue;
+                    }
+                }
+                if let Some(found) = find_sdk_headers(&p) {
+                    return Some(found);
                 }
             }
         }
         None
-    };
+    }
 
     let sdk_headers = if let Ok(custom_dir) = env::var("ADOBE_SDK_DIR") {
         PathBuf::from(custom_dir)
@@ -144,15 +154,26 @@ fn main() {
                 if !zip_path.exists() {
                     zip_path = manifest_sdk.join("Premiere Pro 26.0 C++ SDK Mac.zip");
                 }
+                if !zip_path.exists() {
+                    if let Ok(entries) = fs::read_dir(&manifest_sdk) {
+                        if let Some(any_zip) = entries
+                            .flatten()
+                            .map(|e| e.path())
+                            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("zip"))
+                        {
+                            zip_path = any_zip;
+                        }
+                    }
+                }
 
                 fs::create_dir_all(&adobe_sdk_dir).unwrap();
 
-                let file = std::fs::File::open(&zip_path).expect("Failed to open Adobe SDK zip (Neither Windows nor Mac zip found)");
+                let file = std::fs::File::open(&zip_path).expect("Failed to open Adobe SDK zip in sdk/");
                 let mut archive = zip::ZipArchive::new(file).expect("Failed to parse zip archive");
                 archive.extract(&adobe_sdk_dir).expect("Failed to extract Adobe SDK");
 
                 find_sdk_headers(&adobe_sdk_dir)
-                    .expect("Adobe SDK: no 'Premiere Pro * C++ SDK' directory found after extraction")
+                    .expect("Adobe SDK: no Headers directory containing PrSDKImport.h found after extraction")
             })
     };
 
