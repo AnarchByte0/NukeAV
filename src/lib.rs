@@ -25,7 +25,7 @@ fn get_log_file() -> MutexGuard<'static, Option<std::fs::File>> {
             .open(std::env::temp_dir().join("NukeAV_debug.log"))
             .ok();
         Mutex::new(file)
-    }).lock().unwrap()
+    }).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 #[macro_export]
@@ -57,15 +57,32 @@ pub unsafe extern "C" fn xImportEntry(
     param1: *mut c_void,
     param2: *mut c_void,
 ) -> prMALError {
-    log_debug!("xImportEntry called: selector = {}, param1 = {:?}, param2 = {:?}", selector, param1, param2);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        log_debug!(
+            "xImportEntry called: selector = {}, std_parms = {:?}, param1 = {:?}, param2 = {:?}",
+            selector,
+            std_parms,
+            param1,
+            param2
+        );
 
-    if std_parms.is_null() {
-        return malUnknownError as prMALError;
+        if std_parms.is_null() {
+            log_debug!("xImportEntry early return: std_parms is null for selector = {}", selector);
+            return malUnknownError as prMALError;
+        }
+
+        let res = importer::handle_import_selector(selector, std_parms, param1, param2);
+        log_debug!("xImportEntry returned: {} for selector = {}", res, selector);
+        res
+    }));
+
+    match result {
+        Ok(res) => res,
+        Err(_) => {
+            log_debug!("xImportEntry PANICKED for selector = {}", selector);
+            malUnknownError as prMALError
+        }
     }
-    
-    let res = importer::handle_import_selector(selector, std_parms, param1, param2);
-    log_debug!("xImportEntry returned: {} for selector = {}", res, selector);
-    res
 }
 
 /// Entry point for exporter module (AV1/VP8/VP9 encoding)
@@ -79,10 +96,30 @@ pub unsafe extern "C" fn xSDKExport(
     param1: *mut c_void,
     param2: *mut c_void,
 ) -> prMALError {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        log_debug!(
+            "xSDKExport called: selector = {}, std_parms = {:?}, param1 = {:?}, param2 = {:?}",
+            selector,
+            std_parms,
+            param1,
+            param2
+        );
 
-    if std_parms.is_null() {
-        return malUnknownError as prMALError;
+        if std_parms.is_null() {
+            log_debug!("xSDKExport early return: std_parms is null for selector = {}", selector);
+            return malUnknownError as prMALError;
+        }
+
+        let res = exporter::handle_export_selector(selector, std_parms, param1, param2);
+        log_debug!("xSDKExport returned: {} for selector = {}", res, selector);
+        res
+    }));
+
+    match result {
+        Ok(res) => res,
+        Err(_) => {
+            log_debug!("xSDKExport PANICKED for selector = {}", selector);
+            malUnknownError as prMALError
+        }
     }
-
-    exporter::handle_export_selector(selector, std_parms, param1, param2)
 }

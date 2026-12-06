@@ -36,11 +36,10 @@ pub unsafe fn handle_import_selector(
                 (*import_info).canProvidePeakAudio = 0;
                 (*import_info).canAsync = 1;
                 (*import_info).keepLoaded = 1;
-                if crate::utils::importer::should_avoid_audio_conform() {
-                    (*import_info).avoidAudioConform = 1;
-                } else {
-                    (*import_info).avoidAudioConform = 0;
-                }
+                crate::log_debug!("imInit: checking should_avoid_audio_conform()");
+                let avoid_conform = if crate::utils::importer::should_avoid_audio_conform() { 1 } else { 0 };
+                (*import_info).avoidAudioConform = avoid_conform;
+                crate::log_debug!("imInit: avoidAudioConform = {}", avoid_conform);
             }
             malNoError as prMALError
         }
