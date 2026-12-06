@@ -1,5 +1,9 @@
 ﻿#![allow(dead_code)]
 #![allow(unsafe_op_in_unsafe_fn)]
+#![allow(clippy::missing_safety_doc)]
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::manual_c_str_literals)]
+#![allow(clippy::needless_range_loop)]
 // NukeAV lib name is mandated by Adobe Premiere Pro plugin format (.prm/.dll must match)
 #![allow(non_snake_case)]
 
@@ -27,7 +31,7 @@ fn get_log_file() -> MutexGuard<'static, Option<std::fs::File>> {
 #[macro_export]
 macro_rules! log_debug {
     ($($arg:tt)*) => {
-        let mut guard = crate::get_log_file();
+        let mut guard = $crate::get_log_file();
         if let Some(file) = guard.as_mut() {
             let _ = std::io::Write::write_all(file, format!($($arg)*).as_bytes());
             let _ = std::io::Write::write_all(file, b"\n");

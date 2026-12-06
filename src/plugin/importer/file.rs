@@ -242,11 +242,10 @@ pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void,
     // demuxer away mid-decode, producing missing frames).
     let mut audio_format_ctx: *mut AVFormatContext = ptr::null_mut();
     let mut audio_packet = av_packet_alloc();
-    if audio_stream_idx != -1 && !audio_codec_ctx.is_null() {
-        if avformat_open_input(&mut audio_format_ctx, path_c.as_ptr(), ptr::null_mut(), ptr::null_mut()) != 0 {
+    if audio_stream_idx != -1 && !audio_codec_ctx.is_null()
+        && avformat_open_input(&mut audio_format_ctx, path_c.as_ptr(), ptr::null_mut(), ptr::null_mut()) != 0 {
             audio_format_ctx = ptr::null_mut();
         }
-    }
     if audio_format_ctx.is_null() {
         // No separate context available: disable the audio path rather than
         // fall back to sharing the video demuxer.

@@ -421,8 +421,8 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, param_suite: &PrSDKExport
 
     let set_hidden = |param_id: &[u8], hidden: bool| {
         let mut val: exParamValues = core::mem::zeroed();
-        if let Some(get_param_value) = param_suite.GetParamValue {
-            if get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) == 0 {
+        if let Some(get_param_value) = param_suite.GetParamValue
+            && get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) == 0 {
                 let is_hidden = val.hidden != 0;
                 if is_hidden != hidden {
                     val.hidden = if hidden { 1 } else { 0 };
@@ -431,7 +431,6 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, param_suite: &PrSDKExport
                     }
                 }
             }
-        }
     };
     
     set_hidden(b"NukeCustomFFmpegFlags\0", true); // Always hidden in UI
@@ -526,72 +525,65 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
         for &(v, name) in items {
             add_val(param_id, v, name);
         }
-        if got_val {
-            if let Some(change_param) = param_suite.ChangeParam {
+        if got_val
+            && let Some(change_param) = param_suite.ChangeParam {
                 if param_id == ADBEVideoBitrateEncoding {
                     let cur_val = val.value.__bindgen_anon_1.intValue;
                     crate::log_debug!("rebuild_int_dropdown: restoring ADBEVideoBitrateEncoding to {}", cur_val);
                 }
                 unsafe { change_param(ex_id, 0, param_id.as_ptr() as *const c_char, &val) };
             }
-        }
     };
 
     let rebuild_float_dropdown = |param_id: &[u8], items: &[(f64, &str)]| {
         let mut val: exParamValues = core::mem::zeroed();
         let mut got_val = false;
-        if let Some(get_param_value) = param_suite.GetParamValue {
-            if unsafe { get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) } == 0 {
+        if let Some(get_param_value) = param_suite.GetParamValue
+            && unsafe { get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) } == 0 {
                 got_val = true;
             }
-        }
         clear_constrained(param_id);
         for &(v, name) in items {
             add_val_float(param_id, v, name);
         }
-        if got_val {
-            if let Some(change_param) = param_suite.ChangeParam {
+        if got_val
+            && let Some(change_param) = param_suite.ChangeParam {
                 unsafe { change_param(ex_id, 0, param_id.as_ptr() as *const c_char, &val) };
             }
-        }
     };
 
     let rebuild_time_dropdown = |param_id: &[u8], items: &[(i64, &str)]| {
         let mut val: exParamValues = core::mem::zeroed();
         let mut got_val = false;
-        if let Some(get_param_value) = param_suite.GetParamValue {
-            if unsafe { get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) } == 0 {
+        if let Some(get_param_value) = param_suite.GetParamValue
+            && unsafe { get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) } == 0 {
                 got_val = true;
             }
-        }
         clear_constrained(param_id);
         for &(v, name) in items {
             add_val_time(param_id, v, name);
         }
-        if got_val {
-            if let Some(change_param) = param_suite.ChangeParam {
+        if got_val
+            && let Some(change_param) = param_suite.ChangeParam {
                 unsafe { change_param(ex_id, 0, param_id.as_ptr() as *const c_char, &val) };
             }
-        }
     };
 
     let rebuild_ratio_dropdown = |param_id: &[u8], items: &[(i32, i32, &str)]| {
         let mut val: exParamValues = core::mem::zeroed();
         let mut got_val = false;
-        if let Some(get_param_value) = param_suite.GetParamValue {
-            if unsafe { get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) } == 0 {
+        if let Some(get_param_value) = param_suite.GetParamValue
+            && unsafe { get_param_value(ex_id, 0, param_id.as_ptr() as *const c_char, &mut val) } == 0 {
                 got_val = true;
             }
-        }
         clear_constrained(param_id);
         for &(num, den, name) in items {
             add_val_ratio(param_id, num, den, name);
         }
-        if got_val {
-            if let Some(change_param) = param_suite.ChangeParam {
+        if got_val
+            && let Some(change_param) = param_suite.ChangeParam {
                 unsafe { change_param(ex_id, 0, param_id.as_ptr() as *const c_char, &val) };
             }
-        }
     };
 
     // Width
@@ -809,9 +801,9 @@ pub unsafe fn handle_validate_param_changed(_std_parms: *mut exportStdParms, par
         let rec = &mut *rec;
         rec.rebuildAllParams = 1;
         
-        let std_parms = _std_parms as *mut exportStdParms;
-        if !std_parms.is_null() {
-            if let Some(get_basic_suite) = (*std_parms).getSPBasicSuite {
+        let std_parms = _std_parms;
+        if !std_parms.is_null()
+            && let Some(get_basic_suite) = (*std_parms).getSPBasicSuite {
                 let basic_suite_ptr = get_basic_suite();
                 if !basic_suite_ptr.is_null() {
                     let basic_suite = &*(basic_suite_ptr as *const SPBasicSuite);
@@ -833,7 +825,6 @@ pub unsafe fn handle_validate_param_changed(_std_parms: *mut exportStdParms, par
                     }
                 }
             }
-        }
     }
     malNoError as prMALError
 }

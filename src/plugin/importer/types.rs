@@ -100,11 +100,10 @@ impl Drop for ImporterData {
             }
 
             let mut sws_guard = self.sws_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = sws_guard.take() {
-                if !cached.ctx.is_null() {
+            if let Some(cached) = sws_guard.take()
+                && !cached.ctx.is_null() {
                     sws_freeContext(cached.ctx);
                 }
-            }
 
             // Free context struct itself
             let mut ffmpeg = self.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());

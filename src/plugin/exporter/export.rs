@@ -357,14 +357,14 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     match crate::exporter::ffmpeg::FFmpegEncoder::new(
                                                         &output_path,
                                                         candidate,
-                                                        width as i32,
-                                                        height as i32,
+                                                        width,
+                                                        height,
                                                         fps as i32,
                                                         (target_bitrate * 1000000.0) as i64,
                                                         enable_audio_this_pass,
                                                         audio_codec,
                                                         sample_rate as i32,
-                                                        channels as i32,
+                                                        channels,
                                                         bitrate_mode,
                                                         (max_bitrate * 1000000.0) as i64,
                                                         audio_bitrate,
@@ -402,14 +402,14 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                 encoder_result = crate::exporter::ffmpeg::FFmpegEncoder::new(
                                                     &output_path,
                                                     vcodec,
-                                                    width as i32,
-                                                    height as i32,
+                                                    width,
+                                                    height,
                                                     fps as i32,
                                                     (target_bitrate * 1000000.0) as i64,
                                                     audio_render_initialized && multiplexer_choice != 2 && pass_num == total_passes,
                                                     audio_codec,
                                                     sample_rate as i32,
-                                                    channels as i32,
+                                                    channels,
                                                     bitrate_mode,
                                                     (max_bitrate * 1000000.0) as i64,
                                                     audio_bitrate,
@@ -539,7 +539,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 }
 
                                                                 if let Some(suite) = progress_suite {
-                                                                    let progress_val = (frame_index as f32 / total_frames as f32).min(1.0).max(0.0);
+                                                                    let progress_val = (frame_index as f32 / total_frames as f32).clamp(0.0, 1.0);
                                                                     
                                                                     // Estimate file size
                                                                     let current_bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);

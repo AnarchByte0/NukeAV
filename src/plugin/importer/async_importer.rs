@@ -345,7 +345,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
 
-        let result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst as *mut i8);
+        let result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst);
         release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
@@ -508,7 +508,7 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
     let std_parms = (*importer_data).std_parms;
     if std_parms.is_null() { return malUnknownError as prMALError; }
     
-    let sp_basic = (*std_parms).piSuites as *mut piSuites;
+    let sp_basic = (*std_parms).piSuites;
     if sp_basic.is_null() { return malUnknownError as prMALError; }
     
     let util_funcs = (*sp_basic).utilFuncs;
@@ -602,7 +602,7 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
         
-        let result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst as *mut i8);
+        let result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst);
         release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {

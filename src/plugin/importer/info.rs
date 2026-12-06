@@ -34,8 +34,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     let path_str = get_utf16_string(file_access.filepath);
 
     let cache = METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(guard) = cache.lock() {
-        if let Some(cached) = guard.get(&path_str) {
+    if let Ok(guard) = cache.lock()
+        && let Some(cached) = guard.get(&path_str) {
             crate::log_debug!("handle_get_info8: METADATA CACHE HIT for {}", path_str);
             file_info.hasVideo = 1;
             file_info.vidInfo.imageWidth = cached.width;
@@ -57,7 +57,6 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
             file_info.vidInfo.supportsGetSourceVideo = 1;
             return malNoError as prMALError;
         }
-    }
 
     let Ok(path_c) = CString::new(path_str.clone()) else {
         return malUnknownError as prMALError;

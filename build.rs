@@ -129,11 +129,10 @@ fn main() {
         for entry in fs::read_dir(base).ok()?.flatten() {
             let p = entry.path();
             if p.is_dir() {
-                if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
-                    if name == "__MACOSX" {
+                if let Some(name) = p.file_name().and_then(|n| n.to_str())
+                    && name == "__MACOSX" {
                         continue;
                     }
-                }
                 if let Some(found) = find_sdk_headers(&p) {
                     return Some(found);
                 }
@@ -154,17 +153,15 @@ fn main() {
                 if !zip_path.exists() {
                     zip_path = manifest_sdk.join("Premiere Pro 26.0 C++ SDK Mac.zip");
                 }
-                if !zip_path.exists() {
-                    if let Ok(entries) = fs::read_dir(&manifest_sdk) {
-                        if let Some(any_zip) = entries
+                if !zip_path.exists()
+                    && let Ok(entries) = fs::read_dir(&manifest_sdk)
+                        && let Some(any_zip) = entries
                             .flatten()
                             .map(|e| e.path())
                             .find(|p| p.extension().and_then(|e| e.to_str()) == Some("zip"))
                         {
                             zip_path = any_zip;
                         }
-                    }
-                }
 
                 fs::create_dir_all(&adobe_sdk_dir).unwrap();
 

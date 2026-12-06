@@ -69,20 +69,18 @@ pub fn get_adobe_pref_str(key: &str) -> Option<String> {
                 let name_str = file_name.to_string_lossy();
                 if name_str.starts_with("Profile-") {
                     let prefs_file = version_path.join(name_str.as_ref()).join("Adobe Premiere Pro Prefs");
-                    if prefs_file.exists() {
-                        if let Ok(content) = std::fs::read_to_string(&prefs_file) {
+                    if prefs_file.exists()
+                        && let Ok(content) = std::fs::read_to_string(&prefs_file) {
                             let start_tag = format!("<{}>", key);
                             let end_tag = format!("</{}>", key);
-                            if let Some(start_idx) = content.find(&start_tag) {
-                                if let Some(end_idx) = content.find(&end_tag) {
+                            if let Some(start_idx) = content.find(&start_tag)
+                                && let Some(end_idx) = content.find(&end_tag) {
                                     let val_start = start_idx + start_tag.len();
                                     if end_idx > val_start {
                                         return Some(content[val_start..end_idx].to_string());
                                     }
                                 }
-                            }
                         }
-                    }
                 }
             }
         }

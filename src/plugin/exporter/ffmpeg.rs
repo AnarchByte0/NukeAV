@@ -330,11 +330,10 @@ impl FFmpegEncoder {
                 6 => Some("2"), // slowest / best quality
                 _ => Some("4"),
             };
-            if let Some(cpu_val) = cpu_used_val {
-                if vcodec_name.contains("libaom") || vcodec_name.contains("libvpx") {
+            if let Some(cpu_val) = cpu_used_val
+                && (vcodec_name.contains("libaom") || vcodec_name.contains("libvpx")) {
                     av_opt_set((*codec_ctx).priv_data, CString::new("cpu-used").unwrap().as_ptr(), CString::new(cpu_val).unwrap().as_ptr(), 0);
                 }
-            }
         }
 
         // Film grain
@@ -347,13 +346,12 @@ impl FFmpegEncoder {
 
         // Custom FFmpeg flags (format: key=val,key2=val2 or key=val:key2=val2)
         if !custom_flags.is_empty() && !(*codec_ctx).priv_data.is_null() {
-            for pair in custom_flags.split(|c| c == ',' || c == ';' || c == ':') {
+            for pair in custom_flags.split([',', ';', ':']) {
                 let kv: Vec<&str> = pair.split('=').collect();
-                if kv.len() == 2 {
-                    if let (Ok(key), Ok(val)) = (CString::new(kv[0].trim()), CString::new(kv[1].trim())) {
+                if kv.len() == 2
+                    && let (Ok(key), Ok(val)) = (CString::new(kv[0].trim()), CString::new(kv[1].trim())) {
                         av_opt_set((*codec_ctx).priv_data, key.as_ptr(), val.as_ptr(), 0);
                     }
-                }
             }
         }
 
@@ -587,7 +585,7 @@ impl FFmpegEncoder {
             };
 
             audio_frame = av_frame_alloc();
-            (*audio_frame).format = sample_fmt as i32;
+            (*audio_frame).format = sample_fmt;
             (*audio_frame).nb_samples = frame_size;
             av_channel_layout_copy(&mut (*audio_frame).ch_layout, &(*audio_codec_ctx).ch_layout);
 
@@ -603,8 +601,8 @@ impl FFmpegEncoder {
         }
 
         // --- File I/O Setup ---
-        if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0 {
-            if avio_open(&mut (*fmt_ctx).pb, c_output_path.as_ptr(), AVIO_FLAG_WRITE as i32) < 0 {
+        if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0
+            && avio_open(&mut (*fmt_ctx).pb, c_output_path.as_ptr(), AVIO_FLAG_WRITE as i32) < 0 {
                 if audio_enabled {
                     av_frame_free(&mut audio_frame as *mut _);
                     avcodec_free_context(&mut audio_codec_ctx as *mut _);
@@ -613,7 +611,6 @@ impl FFmpegEncoder {
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to open output file".into());
             }
-        }
 
         let mut muxer_opts: *mut AVDictionary = ptr::null_mut();
         
@@ -682,7 +679,7 @@ impl FFmpegEncoder {
         }
 
         let frame = av_frame_alloc();
-        (*frame).format = dst_fmt as i32;
+        (*frame).format = dst_fmt;
         (*frame).width = width;
         (*frame).height = height;
         av_frame_get_buffer(frame, 32);
@@ -749,7 +746,7 @@ impl FFmpegEncoder {
                 src_linesize.as_ptr(),
                 0,
                 height,
-                (*self.frame).data.as_mut_ptr() as *mut *mut u8,
+                (*self.frame).data.as_mut_ptr(),
                 (*self.frame).linesize.as_mut_ptr(),
             );
 
@@ -768,8 +765,8 @@ impl FFmpegEncoder {
             }
         }
 
-        if let Some(audio_samples) = audio_data {
-            if self.has_audio && !self.audio_codec_ctx.is_null() && !self.swr_ctx.is_null() {
+        if let Some(audio_samples) = audio_data
+            && self.has_audio && !self.audio_codec_ctx.is_null() && !self.swr_ctx.is_null() {
                 self.resample_and_buffer_audio(audio_samples)?;
 
                 let frame_size = (*self.audio_codec_ctx).frame_size as usize;
@@ -801,7 +798,6 @@ impl FFmpegEncoder {
                     }
                 }
             }
-        }
 
         Ok(())
     }

@@ -130,11 +130,10 @@ pub fn worker_thread_loop(
                                 }
                                 let mut cache_guard = cache.0.lock().unwrap();
                                 let limit = crate::utils::importer::get_dynamic_cache_size();
-                                if cache_guard.frame_cache.len() >= limit {
-                                    if let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                if cache_guard.frame_cache.len() >= limit
+                                    && let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
                                         av_frame_free(&mut oldest.frame);
                                     }
-                                }
                                 cache_guard.frame_cache.push_back(CachedFrame {
                                     frame_number: requested_frame,
                                     frame: cloned,
@@ -159,11 +158,10 @@ pub fn worker_thread_loop(
                                 } else {
                                     let mut cache_guard = cache.0.lock().unwrap();
                                     let limit = crate::utils::importer::get_dynamic_cache_size();
-                                    if cache_guard.frame_cache.len() >= limit {
-                                        if let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                    if cache_guard.frame_cache.len() >= limit
+                                        && let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
                                             av_frame_free(&mut oldest.frame);
                                         }
-                                    }
                                     cache_guard.frame_cache.push_back(CachedFrame {
                                         frame_number: decoded_frame,
                                         frame: cloned,
@@ -327,11 +325,10 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
             None => true,
         };
         if needs_recreate {
-            if let Some(old) = sws_guard.take() {
-                if !old.ctx.is_null() {
+            if let Some(old) = sws_guard.take()
+                && !old.ctx.is_null() {
                     sws_freeContext(old.ctx);
                 }
-            }
             let ctx = sws_getContext(
                 params.src_w,
                 params.src_h,

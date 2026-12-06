@@ -71,11 +71,10 @@ pub unsafe fn handle_query_output_settings(std_parms: *mut exportStdParms, param
                                     target_bitrate = val.value.__bindgen_anon_1.floatValue;
                                 }
                             }
-                            if qs.inExportAudio != 0 {
-                                if get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEAudioBitrate.as_ptr() as *const c_char, &mut val) == 0 {
+                            if qs.inExportAudio != 0
+                                && get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEAudioBitrate.as_ptr() as *const c_char, &mut val) == 0 {
                                     audio_bitrate_choice = val.value.__bindgen_anon_1.intValue;
                                 }
-                            }
 
                             let mut total_bitrate_bps = 0.0;
                             if qs.inExportVideo != 0 {
@@ -170,7 +169,7 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
         crate::str_to_utf16(&audio_str, core::ptr::addr_of_mut!(sr.audioSummary) as *mut _, 256);
     }
     
-    return malNoError as prMALError;
+    malNoError as prMALError
 }
 
 pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms, param1: *mut c_void) -> prMALError {
@@ -218,8 +217,8 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
         // 6 -> Fragmented MOV (.mov)
         let ext = match container_val {
             0 => "mkv",
-            1 | 2 | 3 => "mp4",
-            4 | 5 | 6 => "mov",
+            1..=3 => "mp4",
+            4..=6 => "mov",
             _ => if file_type == nuka {
                 "mp4"
             } else if file_type == nuk8 || file_type == nuk9 {
