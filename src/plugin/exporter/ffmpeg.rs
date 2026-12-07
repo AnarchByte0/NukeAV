@@ -1,5 +1,5 @@
 use crate::ffmpeg_ffi::*;
-use std::ffi::CString;
+use std::ffi::{c_void, CString};
 use std::ptr;
 
 pub struct FFmpegEncoder {
@@ -120,15 +120,27 @@ impl FFmpegEncoder {
         };
 
         let mut dst_fmt = preferred_fmts[0];
-        if !(*codec).pix_fmts.is_null() {
+        // AVCodec is opaque in FFmpeg 9; query supported formats instead of
+        // reading the (removed) pix_fmts field.
+        let mut pix_fmt_list: *const c_void = ptr::null();
+        let mut pix_fmt_count: i32 = 0;
+        if avcodec_get_supported_config(
+            ptr::null(),
+            codec,
+            AV_CODEC_CONFIG_PIX_FORMAT,
+            0,
+            &mut pix_fmt_list,
+            &mut pix_fmt_count,
+        ) >= 0
+            && !pix_fmt_list.is_null()
+        {
+            let formats = pix_fmt_list as *const AVPixelFormat;
             'outer: for &pref in preferred_fmts {
-                let mut i = 0;
-                while *(*codec).pix_fmts.add(i) != AV_PIX_FMT_NONE {
-                    if *(*codec).pix_fmts.add(i) == pref {
+                for i in 0..pix_fmt_count as usize {
+                    if *formats.add(i) == pref {
                         dst_fmt = pref;
                         break 'outer;
                     }
-                    i += 1;
                 }
             }
         }
@@ -499,30 +511,47 @@ impl FFmpegEncoder {
 
             // Select best supported sample format and sample rate
             let mut sample_fmt = AV_SAMPLE_FMT_FLTP;
-            if !(*audio_codec).sample_fmts.is_null() {
-                let mut i = 0;
+            let mut sample_fmt_list: *const c_void = ptr::null();
+            let mut sample_fmt_count: i32 = 0;
+            if avcodec_get_supported_config(
+                ptr::null(),
+                audio_codec,
+                AV_CODEC_CONFIG_SAMPLE_FORMAT,
+                0,
+                &mut sample_fmt_list,
+                &mut sample_fmt_count,
+            ) >= 0
+                && !sample_fmt_list.is_null()
+            {
+                let formats = sample_fmt_list as *const AVSampleFormat;
                 let mut found_fltp = false;
-                while *(*audio_codec).sample_fmts.add(i) != AV_SAMPLE_FMT_NONE {
-                    let fmt = *(*audio_codec).sample_fmts.add(i);
-                    if fmt == AV_SAMPLE_FMT_FLTP {
-                        sample_fmt = fmt;
+                for i in 0..sample_fmt_count as usize {
+                    if *formats.add(i) == AV_SAMPLE_FMT_FLTP {
                         found_fltp = true;
                         break;
                     }
-                    i += 1;
                 }
-                if !found_fltp {
-                    sample_fmt = *(*audio_codec).sample_fmts;
-                }
+                sample_fmt = if found_fltp { AV_SAMPLE_FMT_FLTP } else { *formats };
             }
             audio_sample_fmt = sample_fmt;
 
             let mut target_sample_rate = sample_rate;
-            if !(*audio_codec).supported_samplerates.is_null() {
-                let mut i = 0;
+            let mut rate_list: *const c_void = ptr::null();
+            let mut rate_count: i32 = 0;
+            if avcodec_get_supported_config(
+                ptr::null(),
+                audio_codec,
+                AV_CODEC_CONFIG_SAMPLE_RATE,
+                0,
+                &mut rate_list,
+                &mut rate_count,
+            ) >= 0
+                && !rate_list.is_null()
+            {
+                let rates = rate_list as *const i32;
                 let mut best_rate = 0;
-                while *(*audio_codec).supported_samplerates.add(i) != 0 {
-                    let rate = *(*audio_codec).supported_samplerates.add(i);
+                for i in 0..rate_count as usize {
+                    let rate = *rates.add(i);
                     if rate == sample_rate {
                         best_rate = rate;
                         break;
@@ -530,7 +559,6 @@ impl FFmpegEncoder {
                     if best_rate == 0 || rate == 48000 {
                         best_rate = rate;
                     }
-                    i += 1;
                 }
                 if best_rate != 0 {
                     target_sample_rate = best_rate;
@@ -798,7 +826,7 @@ impl FFmpegEncoder {
             }
 
             // The encoder may still hold a reference to the previous frame's
-            // buffer; make sure we never overwrite it in place.
+            // buffer; never overwrite it in place.
             if av_frame_make_writable(self.frame) < 0 {
                 return Err("Failed to make video frame writable".into());
             }

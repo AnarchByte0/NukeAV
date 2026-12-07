@@ -17,8 +17,8 @@ env:
   VCPKG_ROOT: ${{ github.workspace }}/target/vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
   SKIP_FFMPEG_UPDATE: "1"
-  # Bump when you want to rebuild FFmpeg from scratch (v2 = pinned vcpkg commit)
-  VCPKG_CACHE_VERSION: "v2"
+  # Bump when you want to rebuild FFmpeg from scratch (v3 = FFmpeg 9.1)
+  VCPKG_CACHE_VERSION: "v3"
 
 jobs:
   build-windows:

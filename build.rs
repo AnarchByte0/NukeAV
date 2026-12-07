@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::fs;
 
-/// vcpkg commit whose FFmpeg port is 8.0.1, matching the ABI major versions of
-/// the checked-in bindings in `src/ffi/ffmpeg.rs`. Override with `VCPKG_COMMIT`
-/// when regenerating the bindings against a different FFmpeg.
-const VCPKG_PINNED_COMMIT: &str = "f86152d27fbc290a4152ebd1cecc0bd9edaa9859";
+/// vcpkg commit with the FFmpeg 9.1 port. Bindings are generated from the
+/// installed FFmpeg headers, so this pin only controls which FFmpeg version is
+/// built. Override with `VCPKG_COMMIT` to test another port version.
+const VCPKG_PINNED_COMMIT: &str = "2b79905aad2ce7189465c685f90636347f3ba767";
 
 /// Check out the pinned vcpkg commit (or `VCPKG_COMMIT`). Returns false when
 /// the directory is not a git checkout or the checkout failed.
@@ -57,51 +57,92 @@ fn hack_portfile(vcpkg_dir: &Path) {
     fs::write(&portfile, new_content).unwrap();
 }
 
-/// `src/ffi/ffmpeg.rs` contains hand-maintained bindings generated against
-/// FFmpeg 8.0. vcpkg tracks upstream HEAD, so a newer FFmpeg would silently
-/// change struct layouts (AVFormatContext/AVCodecContext/AVFrame) and cause UB.
-/// Fail loudly instead of building an incompatible plugin.
-fn verify_ffmpeg_bindings(vcpkg_dir: &Path, triplet: &str) {
-    let include = vcpkg_dir.join("installed").join(triplet).join("include");
-    if !include.exists() {
-        return;
+const FFMPEG_WRAPPER_HEADER: &str = r#"
+#include <libavcodec/avcodec.h>
+#include <libavformat/avformat.h>
+#include <libavutil/avutil.h>
+#include <libavutil/channel_layout.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/imgutils.h>
+#include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
+#include <libavutil/samplefmt.h>
+#include <libswscale/swscale.h>
+#include <libswresample/swresample.h>
+"#;
+
+fn ffmpeg_include_dir(vcpkg_dir: &Path, triplet: &str) -> Option<PathBuf> {
+    if let Ok(dir) = env::var("FFMPEG_INCLUDE_DIR") {
+        let path = PathBuf::from(dir);
+        if path.join("libavcodec").join("avcodec.h").exists() {
+            return Some(path);
+        }
     }
+    let path = vcpkg_dir.join("installed").join(triplet).join("include");
+    if path.join("libavcodec").join("avcodec.h").exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
 
-    let expected: &[(&str, &str, u32)] = &[
-        ("libavcodec", "LIBAVCODEC_VERSION_MAJOR", 62),
-        ("libavformat", "LIBAVFORMAT_VERSION_MAJOR", 62),
-        ("libavutil", "LIBAVUTIL_VERSION_MAJOR", 60),
-        ("libswscale", "LIBSWSCALE_VERSION_MAJOR", 9),
-        ("libswresample", "LIBSWRESAMPLE_VERSION_MAJOR", 6),
-    ];
+/// Generate the FFmpeg FFI directly from the installed headers so the bindings
+/// always match the FFmpeg version vcpkg actually built.
+fn generate_ffmpeg_bindings(include_dir: &Path, out_dir: &Path) {
+    let mut builder = bindgen::Builder::default()
+        .header_contents("ffmpeg_wrapper.h", FFMPEG_WRAPPER_HEADER)
+        .clang_arg(format!("-I{}", include_dir.display()))
+        .prepend_enum_name(false)
+        .layout_tests(false);
 
-    for &(lib, define, expected_major) in expected {
-        let mut found = None;
-        for header in ["version_major.h", "version.h"] {
-            let path = include.join(lib).join(header);
-            let Ok(content) = fs::read_to_string(&path) else { continue };
-            for line in content.lines() {
-                let mut parts = line.split_whitespace();
-                if parts.next() == Some("#define")
-                    && parts.next() == Some(define)
-                {
-                    found = parts.next().and_then(|v| v.parse::<u32>().ok());
+    // The bundled clang on Windows does not know where the C runtime headers
+    // are; reuse the same MinGW include roots as the Adobe bindings above.
+    #[cfg(windows)]
+    {
+        // clang.exe defaults to the MSVC target even when Rust targets MinGW;
+        // that makes MinGW's headers expand __declspec in places clang rejects.
+        if matches!(env::var("CARGO_CFG_TARGET_ENV").as_deref(), Ok("gnu")) {
+            let arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+            let triplet = if arch == "x86" {
+                "i686-w64-windows-gnu"
+            } else {
+                "x86_64-w64-windows-gnu"
+            };
+            builder = builder.clang_arg(format!("--target={}", triplet));
+        }
+        for sys_inc in &[
+            r"C:\msys64\ucrt64\include",
+            r"C:\msys64\mingw64\include",
+        ] {
+            let path = Path::new(sys_inc);
+            if path.exists() {
+                builder = builder.clang_arg(format!("-isystem{}", path.display()));
+            }
+        }
+        // GCC's private headers (mm_malloc.h, stddef.h, ...) live under
+        // mingw64/lib/gcc/<target>/<version>/include.
+        if let Ok(targets) = fs::read_dir(r"C:\msys64\mingw64\lib\gcc") {
+            for target in targets.flatten() {
+                if let Ok(versions) = fs::read_dir(target.path()) {
+                    for version in versions.flatten() {
+                        let include = version.path().join("include");
+                        if include.exists() {
+                            builder = builder.clang_arg(format!("-isystem{}", include.display()));
+                        }
+                    }
                 }
             }
-            if found.is_some() {
-                break;
-            }
-        }
-        if let Some(major) = found
-            && major != expected_major
-        {
-            panic!(
-                "FFmpeg ABI mismatch: vcpkg installed {lib} major version {major}, but \
-                 src/ffi/ffmpeg.rs targets FFmpeg 8.0 ({lib} major {expected_major}). \
-                 Pin the FFmpeg port in vcpkg or regenerate the bindings before building."
-            );
         }
     }
+
+    let bindings = builder
+        .generate()
+        .unwrap_or_else(|e| panic!("Cannot generate FFmpeg bindings from {}: {:?}", include_dir.display(), e));
+
+    let path = out_dir.join("ffmpeg_bindings.rs");
+    bindings
+        .write_to_file(&path)
+        .expect("Couldn't write FFmpeg bindings!");
 }
 
 fn run_command_streaming(cmd_program: &Path, cmd_args: &[&str], current_dir: &Path) -> std::process::ExitStatus {
@@ -192,6 +233,7 @@ fn main() {
     }
 
     println!("cargo:rerun-if-changed=src/ffi/wrapper.hpp");
+    println!("cargo:rerun-if-changed=src/ffi/ffmpeg_bindings_cache.rs");
     
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -468,8 +510,30 @@ fn main() {
         }
     }
 
+    // Bindings come from the actual headers vcpkg installed. SKIP_FFMPEG_BUILD
+    // falls back to the checked-in FFmpeg 9 cache for local type-checking.
+    match ffmpeg_include_dir(&vcpkg_dir, triplet) {
+        Some(include_dir) => generate_ffmpeg_bindings(&include_dir, &out_dir),
+        None if skip_ffmpeg_build => {
+            let fallback = PathBuf::from(&manifest_dir)
+                .join("src")
+                .join("ffi")
+                .join("ffmpeg_bindings_cache.rs");
+            fs::copy(&fallback, out_dir.join("ffmpeg_bindings.rs")).unwrap_or_else(|e| {
+                panic!(
+                    "Failed to copy FFmpeg fallback bindings from {}: {}",
+                    fallback.display(),
+                    e
+                )
+            });
+        }
+        None => panic!(
+            "FFmpeg headers not found in {} after vcpkg install",
+            vcpkg_dir.display()
+        ),
+    }
+
     if !skip_ffmpeg_build {
-        verify_ffmpeg_bindings(&vcpkg_dir, triplet);
         unsafe {
             if env::var("VCPKG_ROOT").is_err() {
                 env::set_var("VCPKG_ROOT", &vcpkg_dir);
