@@ -12,7 +12,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     if file_ref.is_null() {
         return malUnknownError as prMALError;
     }
-    let importer_data = &mut *(file_ref as *mut ImporterData);
+    let importer_data = &*(file_ref as *const ImporterData);
 
     let import_audio = param2 as *mut imImportAudioRec7;
     if import_audio.is_null() {
@@ -20,7 +20,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     }
     let import_audio = &mut *import_audio;
 
-    let ffmpeg = importer_data.ffmpeg.lock().unwrap();
+    let ffmpeg = importer_data.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
     if ffmpeg.audio_codec_ctx.is_null() {
         return malUnknownError as prMALError;
     }
@@ -29,14 +29,16 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     let size = import_audio.size;
     let buffer = import_audio.buffer;
 
+    let mut audio = importer_data.audio.lock().unwrap_or_else(|e| e.into_inner());
+
     let num_channels = (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize;
-    if num_channels == 0 || importer_data.audio_buffer.is_empty() || buffer.is_null() {
+    if num_channels == 0 || audio.buffer.is_empty() || buffer.is_null() {
         return malUnknownError as prMALError;
     }
 
     // Check if we need to seek
-    let in_buffer_range = position >= importer_data.audio_buffer_start_sample
-        && position < importer_data.audio_buffer_start_sample + importer_data.audio_buffer[0].len() as i64;
+    let in_buffer_range = position >= audio.start_sample
+        && position < audio.start_sample + audio.buffer[0].len() as i64;
 
     if !in_buffer_range {
         let audio_stream = *(*ffmpeg.audio_format_ctx).streams.add(importer_data.audio_stream_idx as usize);
@@ -49,7 +51,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
             0
         };
 
-        crate::log_debug!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, importer_data.audio_buffer_start_sample, importer_data.audio_buffer[0].len());
+        crate::log_debug!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, audio.start_sample, audio.buffer[0].len());
 
         av_seek_frame(
             ffmpeg.audio_format_ctx,
@@ -60,17 +62,17 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         avcodec_flush_buffers(ffmpeg.audio_codec_ctx);
 
         for ch in 0..num_channels {
-            importer_data.audio_buffer[ch].clear();
+            audio.buffer[ch].clear();
         }
-        importer_data.audio_buffer_start_sample = position;
-        importer_data.needs_first_pts = true;
+        audio.start_sample = position;
+        audio.needs_first_pts = true;
     } else {
-        let discard = (position - importer_data.audio_buffer_start_sample) as usize;
+        let discard = (position - audio.start_sample) as usize;
         if discard > 0 {
             for ch in 0..num_channels {
-                importer_data.audio_buffer[ch].drain(0..discard);
+                audio.buffer[ch].drain(0..discard);
             }
-            importer_data.audio_buffer_start_sample = position;
+            audio.start_sample = position;
         }
     }
 
@@ -82,7 +84,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     // samples: when the first decoded PTS rewinds audio_buffer_start_sample
     // below position (AVSEEK_FLAG_BACKWARD lands early), the buffer needs
     // extra content before anything maps onto the requested range.
-    while (importer_data.audio_buffer_start_sample + importer_data.audio_buffer[0].len() as i64) < (position + size as i64) {
+    while (audio.start_sample + audio.buffer[0].len() as i64) < (position + size as i64) {
         if av_read_frame(ffmpeg.audio_format_ctx, ffmpeg.audio_packet) < 0 {
             break;
         }
@@ -92,7 +94,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                 while avcodec_receive_frame(ffmpeg.audio_codec_ctx, ffmpeg.audio_frame) == 0 {
                     let frame = ffmpeg.audio_frame;
 
-                    if importer_data.needs_first_pts {
+                    if audio.needs_first_pts {
                         let pts = if (*frame).pts != AV_NOPTS_VALUE {
                             (*frame).pts
                         } else {
@@ -100,20 +102,20 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                         };
                         if pts != AV_NOPTS_VALUE && time_base.den > 0 && sample_rate > 0 {
                             let actual_start_sample = (pts * sample_rate * time_base.num as i64) / time_base.den as i64;
-                            importer_data.audio_buffer_start_sample = actual_start_sample;
+                            audio.start_sample = actual_start_sample;
                         }
-                        importer_data.needs_first_pts = false;
-                        crate::log_debug!("[audio] first pts: actual_start={} requested={}", importer_data.audio_buffer_start_sample, position);
+                        audio.needs_first_pts = false;
+                        crate::log_debug!("[audio] first pts: actual_start={} requested={}", audio.start_sample, position);
                     }
 
-                    if importer_data.audio_buffer_start_sample > position {
-                        let gap = (importer_data.audio_buffer_start_sample - position) as usize;
+                    if audio.start_sample > position {
+                        let gap = (audio.start_sample - position) as usize;
                         for ch in 0..num_channels {
                             let mut zeros = vec![0.0f32; gap];
-                            zeros.extend(&importer_data.audio_buffer[ch]);
-                            importer_data.audio_buffer[ch] = zeros;
+                            zeros.extend(&audio.buffer[ch]);
+                            audio.buffer[ch] = zeros;
                         }
-                        importer_data.audio_buffer_start_sample = position;
+                        audio.start_sample = position;
                         crate::log_debug!("[audio] gap padded: {} samples", gap);
                     }
 
@@ -140,14 +142,14 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
                         if converted > 0 {
                             for ch in 0..num_channels {
-                                importer_data.audio_buffer[ch].extend_from_slice(&resampled_channels[ch][..converted as usize]);
+                                audio.buffer[ch].extend_from_slice(&resampled_channels[ch][..converted as usize]);
                             }
                         }
                     } else {
                         for ch in 0..num_channels {
                             let data_ptr = (*frame).data[ch] as *const f32;
                             let slice = core::slice::from_raw_parts(data_ptr, nb_samples as usize);
-                            importer_data.audio_buffer[ch].extend_from_slice(slice);
+                            audio.buffer[ch].extend_from_slice(slice);
                         }
                     }
                 }
@@ -158,26 +160,26 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     // Normalize so buffer[0] maps exactly to `position`: without this drain,
     // audio content from before `position` would be served at `position`
     // (audio lagging behind video after every seek).
-    let delta = position - importer_data.audio_buffer_start_sample;
+    let delta = position - audio.start_sample;
     if delta > 0 {
         let skip = delta as usize;
-        if skip <= importer_data.audio_buffer[0].len() {
+        if skip <= audio.buffer[0].len() {
             for ch in 0..num_channels {
-                importer_data.audio_buffer[ch].drain(0..skip);
+                audio.buffer[ch].drain(0..skip);
             }
-            importer_data.audio_buffer_start_sample = position;
+            audio.start_sample = position;
             crate::log_debug!("[audio] realign: drained {} samples", skip);
         } else {
-            crate::log_debug!("[audio] realign skipped: skip={} > buffer len={}", skip, importer_data.audio_buffer[0].len());
+            crate::log_debug!("[audio] realign skipped: skip={} > buffer len={}", skip, audio.buffer[0].len());
         }
     }
 
-    let copy_size = std::cmp::min(size as usize, importer_data.audio_buffer[0].len());
+    let copy_size = std::cmp::min(size as usize, audio.buffer[0].len());
 
     for ch in 0..num_channels {
         let dest = *buffer.add(ch);
         if copy_size > 0 {
-            let src = &importer_data.audio_buffer[ch][..copy_size];
+            let src = &audio.buffer[ch][..copy_size];
             ptr::copy_nonoverlapping(src.as_ptr(), dest, copy_size);
         }
 
@@ -190,10 +192,10 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
     if copy_size > 0 {
         for ch in 0..num_channels {
-            importer_data.audio_buffer[ch].drain(0..copy_size);
+            audio.buffer[ch].drain(0..copy_size);
         }
     }
-    importer_data.audio_buffer_start_sample += copy_size as i64;
+    audio.start_sample += copy_size as i64;
     crate::log_debug!("[audio] served: pos={} size={} copy={} short_fill={}", position, size, copy_size, copy_size < size as usize);
 
     malNoError as prMALError

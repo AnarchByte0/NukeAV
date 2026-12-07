@@ -12,10 +12,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
+  # Keep vcpkg where the CI cache step expects it (target/vcpkg). Without
+  # this, build.rs clones into OUT_DIR/vcpkg and the cache never hits.
+  VCPKG_ROOT: ${{ github.workspace }}/target/vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
   SKIP_FFMPEG_UPDATE: "1"
-  # Bump to v2 when you want to rebuild FFmpeg from scratch
-  VCPKG_CACHE_VERSION: "v1"
+  # Bump when you want to rebuild FFmpeg from scratch (v2 = pinned vcpkg commit)
+  VCPKG_CACHE_VERSION: "v2"
 
 jobs:
   build-windows:
@@ -187,7 +190,7 @@ jobs:
             <key>CFBundleName</key>
             <string>NukeAV</string>
             <key>CFBundlePackageType</key>
-            <string>Bndl</string>
+            <string>BNDL</string>
             <key>CFBundleSignature</key>
             <string>????</string>
             <key>CFBundleVersion</key>

@@ -56,20 +56,11 @@ pub unsafe fn handle_query_output_settings(std_parms: *mut exportStdParms, param
                                 qs.outAudioChannelType = val.value.__bindgen_anon_1.intValue as _;
                             }
 
-                            if qs.inExportVideo != 0 {
-                                get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEVideoBitrateEncoding.as_ptr() as *const c_char, &mut val);
-                                let bitrate_mode = val.value.__bindgen_anon_1.intValue;
-
-                                let mut target_param: &[u8] = ADBEVideoTargetBitrate;
-                                if bitrate_mode == 1 {
-                                    target_param = b"NukeVideoConstantQP\0";
-                                } else if bitrate_mode == 3 {
-                                    target_param = b"NukeVideoTargetQuality\0";
-                                }
-
-                                if get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, target_param.as_ptr() as *const c_char, &mut val) == 0 {
+                            // Always report the real bitrate: QP/CQ values are
+                            // quality settings, not a bitrate in Mbps.
+                            if qs.inExportVideo != 0
+                                && get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEVideoTargetBitrate.as_ptr() as *const c_char, &mut val) == 0 {
                                     target_bitrate = val.value.__bindgen_anon_1.floatValue;
-                                }
                             }
                             if qs.inExportAudio != 0
                                 && get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEAudioBitrate.as_ptr() as *const c_char, &mut val) == 0 {
@@ -159,7 +150,15 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
     let fps = 254016000000.0 / (fps_ticks as f64);
     
     if sr.exportVideo != 0 {
-        let video_str = format!("Video: AV1, {}x{}, {:.2} fps", width, height, fps);
+        let file_type = sr.privateData as usize as u32;
+        let codec_name = if file_type == u32::from_be_bytes(*b"Nuk9") {
+            "VP9"
+        } else if file_type == u32::from_be_bytes(*b"Nuk8") {
+            "VP8"
+        } else {
+            "AV1"
+        };
+        let video_str = format!("Video: {}, {}x{}, {:.2} fps", codec_name, width, height, fps);
         crate::str_to_utf16(&video_str, core::ptr::addr_of_mut!(sr.videoSummary) as *mut _, 256);
     }
     
@@ -219,6 +218,7 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
             0 => "mkv",
             1..=3 => "mp4",
             4..=6 => "mov",
+            7 => "webm",
             _ => if file_type == nuka {
                 "mp4"
             } else if file_type == nuk8 || file_type == nuk9 {

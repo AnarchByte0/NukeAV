@@ -9,6 +9,27 @@ const FOURCC_VP8: u32 = u32::from_be_bytes(*b"NukP"); // Default fallback
 const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
 const MULTIPASS_HARDWARE_PASSES: i32 = 1;
 
+/// Adobe reports channel *layout* types (1 = mono, 2 = stereo, 3 = 5.1),
+/// not the physical channel count.
+fn channel_count_from_type(channel_type: i32) -> i32 {
+    match channel_type {
+        1 => 1,
+        2 => 2,
+        3 => 6,
+        n if n > 0 => n,
+        _ => 2,
+    }
+}
+
+fn gcd(mut a: i64, mut b: i64) -> i64 {
+    while b != 0 {
+        let t = b;
+        b = a % b;
+        a = t;
+    }
+    a.abs().max(1)
+}
+
 #[allow(unused_variables)]
 fn log_debug(msg: &str) {
     #[cfg(debug_assertions)]
@@ -128,6 +149,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut width = 1920;
                             let mut height = 1080;
                             let mut target_bitrate = 10.0;
+                            let mut quality = 30.0; // sane fallback for QP/CQ modes
                             let mut sample_rate = 48000.0;
                             let mut channels = 2; // stereo
                             let mut container_choice = 0; // mp4
@@ -162,15 +184,24 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEVideoBitrateEncoding.as_ptr() as *const c_char, &mut val);
                                 bitrate_mode = val.value.__bindgen_anon_1.intValue;
 
-                                let mut target_param: &[u8] = ADBEVideoTargetBitrate;
-                                if bitrate_mode == 1 {
-                                    target_param = b"NukeVideoConstantQP\0";
-                                } else if bitrate_mode == 3 {
-                                    target_param = b"NukeVideoTargetQuality\0";
-                                }
-
-                                get_param_value(export_rec.exporterPluginID, 0, target_param.as_ptr() as *const c_char, &mut val);
+                                // The bitrate is a bitrate even when QP/CQ rate
+                                // control is active; QP/CQ values are separate
+                                // parameters and must not be read as Mbps.
+                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoTargetBitrate.as_ptr() as *const c_char, &mut val);
                                 target_bitrate = val.value.__bindgen_anon_1.floatValue;
+
+                                get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoConstantQP\0".as_ptr() as *const c_char, &mut val);
+                                let constant_qp = val.value.__bindgen_anon_1.floatValue;
+                                get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoTargetQuality\0".as_ptr() as *const c_char, &mut val);
+                                let target_quality = val.value.__bindgen_anon_1.floatValue;
+                                quality = if bitrate_mode == 1 {
+                                    constant_qp
+                                } else if bitrate_mode == 3 {
+                                    target_quality
+                                } else {
+                                    0.0
+                                };
+
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEVideoMaxBitrate.as_ptr() as *const c_char, &mut val);
                                 max_bitrate = val.value.__bindgen_anon_1.floatValue;
 
@@ -193,7 +224,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEAudioRatePerSecond.as_ptr() as *const c_char, &mut val);
                                 sample_rate = val.value.__bindgen_anon_1.floatValue;
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEAudioNumChannels.as_ptr() as *const c_char, &mut val);
-                                channels = val.value.__bindgen_anon_1.intValue;
+                                channels = channel_count_from_type(val.value.__bindgen_anon_1.intValue);
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEAudioBitrate.as_ptr() as *const c_char, &mut val);
                                 audio_bitrate_choice = val.value.__bindgen_anon_1.intValue;
                                 get_param_value(export_rec.exporterPluginID, 0, b"NukeAudioCodec\0".as_ptr() as *const c_char, &mut val);
@@ -320,8 +351,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             // FPS as rational: fps = TICKS_PER_SEC / ticks_per_frame
                             // Use integer arithmetic to avoid precision loss
                             const TICKS_PER_SEC: i64 = 254016000000;
-                            let fps_num = TICKS_PER_SEC;
-                            let fps_den = if ticks_per_frame > 0 { ticks_per_frame as i64 } else { TICKS_PER_SEC / 30 };
+                            let fps_den_raw = if ticks_per_frame > 0 { ticks_per_frame as i64 } else { TICKS_PER_SEC / 30 };
+                            // Reduce to a small exact rational (e.g. 30000/1001)
+                            // so it fits AVRational and preserves 29.97, 23.976, ...
+                            let g = gcd(TICKS_PER_SEC, fps_den_raw);
+                            let fps_num = TICKS_PER_SEC / g;
+                            let fps_den = fps_den_raw / g;
                             let fps = fps_num as f64 / fps_den as f64;
                             
                             // Get Platform Path
@@ -359,8 +394,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         candidate,
                                                         width,
                                                         height,
-                                                        fps as i32,
+                                                        fps_num as i32,
+                                                        fps_den as i32,
                                                         (target_bitrate * 1000000.0) as i64,
+                                                        quality,
                                                         enable_audio_this_pass,
                                                         audio_codec,
                                                         sample_rate as i32,
@@ -404,8 +441,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     vcodec,
                                                     width,
                                                     height,
-                                                    fps as i32,
+                                                    fps_num as i32,
+                                                    fps_den as i32,
                                                     (target_bitrate * 1000000.0) as i64,
+                                                    quality,
                                                     audio_render_initialized && multiplexer_choice != 2 && pass_num == total_passes,
                                                     audio_codec,
                                                     sample_rate as i32,
@@ -515,7 +554,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 let mut audio_samples: Option<Vec<Vec<f32>>> = None;
                                                                 frame_index += 1;
  
-                                                                if audio_render_initialized {
+                                                                // Only pull audio on the pass that actually muxes it:
+                                                                // a first analysis pass would consume the renderer and
+                                                                // leave the final pass with nothing (silent export).
+                                                                if encoder.has_audio() {
                                                                     let expected_total_audio_samples = ((frame_index as f64 / fps) * sample_rate).round() as u64;
                                                                     let samples_to_request = expected_total_audio_samples - total_audio_samples_requested;
  

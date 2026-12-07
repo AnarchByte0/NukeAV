@@ -5,6 +5,20 @@ use std::ptr;
 use crate::*;
 use crate::importer::types::{ImporterData, WorkerCommand};
 
+/// Convert a Premiere PrTime tick value to a frame number.
+///
+/// Done in i128: `frame_time * fps_num` exceeds i64::MAX for clips longer than
+/// roughly 20 minutes at 29.97 fps (TICKS_PER_SEC = 254_016_000_000).
+fn pr_time_to_frame(frame_time: i64, fps_num: i64, fps_den: i64) -> i32 {
+    const TICKS_PER_SEC: i128 = 254_016_000_000;
+    if fps_num <= 0 || fps_den <= 0 {
+        return 0;
+    }
+    let frame = (frame_time as i128 * fps_num as i128)
+        / (fps_den as i128 * TICKS_PER_SEC);
+    frame.clamp(0, i32::MAX as i128) as i32
+}
+
 // -----------------------------------------------------------------------------
 // Public structures
 // -----------------------------------------------------------------------------
@@ -97,6 +111,20 @@ pub unsafe fn handle_create_async_importer(
 // -----------------------------------------------------------------------------
 
 pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_void) -> prMALError {
+    // Never let a Rust panic unwind across the FFI boundary into Premiere.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        async_importer_entry_inner(selector, param)
+    }));
+    match result {
+        Ok(res) => res,
+        Err(_) => {
+            crate::log_debug!("async_importer_entry PANICKED for selector = {}", selector);
+            aiUnknownError as prMALError
+        }
+    }
+}
+
+unsafe fn async_importer_entry_inner(selector: c_int, param: *mut c_void) -> prMALError {
     crate::log_debug!("async_importer_entry called: selector = {}, param = {:?}", selector, param);
 
     // aiInitiateAsyncRead — queue the request and return immediately.
@@ -110,8 +138,7 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
                     let importer_data = &*(async_data.importer_data_ptr as *const ImporterData);
                     
                     let frame_time = (*request).inSourceRec.inFrameTime;
-                    const TICKS_PER_SEC: i64 = 254016000000;
-                    let frame_number = ((frame_time * async_data.fps_num) / (async_data.fps_den * TICKS_PER_SEC)) as i32;
+                    let frame_number = pr_time_to_frame(frame_time, async_data.fps_num, async_data.fps_den);
                     
                     let (lock, _cvar) = &*importer_data.cache;
                     let mut state = lock.lock().unwrap();
@@ -181,7 +208,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
         crate::log_debug!("handle_ai_get_frame: importer_data_ptr is 0!");
         return aiFrameNotFound as prMALError;
     }
-    let importer_data = &mut *(async_data.importer_data_ptr as *mut ImporterData);
+    let importer_data = &*(async_data.importer_data_ptr as *const ImporterData);
 
     crate::log_debug!(
         "handle_ai_get_frame: async_data={:?}, importer_data={:?}",
@@ -196,9 +223,8 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
     let formats_ptr   = (*src_video).inFrameFormats;
 
     // Convert PrTime to a frame number (PrTime ticks = 254016000000 per second).
-    // Use integer arithmetic to avoid precision loss on long timelines.
-    const TICKS_PER_SEC: i64 = 254016000000;
-    let frame_number = ((frame_time * async_data.fps_num) / (async_data.fps_den * TICKS_PER_SEC)) as i32;
+    // Use i128 arithmetic to avoid overflow on long clips.
+    let frame_number = pr_time_to_frame(frame_time, async_data.fps_num, async_data.fps_den);
 
     crate::log_debug!(
         "handle_ai_get_frame: frame_time={}, frame_number={}, fps={}/{}",
@@ -365,11 +391,23 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
 
     // Modern path via PrSDKPPixSuite.
     let ppix_suite = &*(ppix_suite_ptr as *const PrSDKPPixSuite);
+    // The suite must stay acquired until every call through `ppix_suite`
+    // (including Dispose) is done.
+    let release_ppix_suite = || {
+        if let Some(rel) = (*sp_basic).ReleaseSuite {
+            rel(ppix_suite_name.as_ptr() as *const i8, 1);
+        }
+    };
 
     let mut dst_ptr: *mut i8 = ptr::null_mut();
     let get_px_err = match ppix_suite.GetPixels {
         Some(f) => f(ppix_hand, PrPPixBufferAccess_PrPPixBufferAccess_ReadWrite, &mut dst_ptr),
-        None    => { release_suite(); return aiFrameNotFound as prMALError; }
+        None    => {
+            if let Some(dispose) = ppix_suite.Dispose { dispose(ppix_hand); }
+            release_ppix_suite();
+            release_suite();
+            return aiFrameNotFound as prMALError;
+        }
     };
 
     let mut rowbytes: i32 = 0;
@@ -378,14 +416,11 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
         None    => 0,
     };
 
-    if let Some(rel) = (*sp_basic).ReleaseSuite {
-        rel(ppix_suite_name.as_ptr() as *const i8, 1);
-    }
-
     if get_px_err != 0 || dst_ptr.is_null() || rowbytes <= 0 {
         if let Some(dispose) = ppix_suite.Dispose {
             dispose(ppix_hand);
         }
+        release_ppix_suite();
         release_suite();
         return aiFrameNotFound as prMALError;
     }
@@ -393,12 +428,12 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
     // -- Decode directly into the PPix pixel buffer ---------------------------
     let decode_result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
 
-    release_suite();
-
     if decode_result != malNoError as prMALError {
         if let Some(dispose) = ppix_suite.Dispose {
             dispose(ppix_hand);
         }
+        release_ppix_suite();
+        release_suite();
         return aiFrameNotFound as prMALError;
     }
 
@@ -407,10 +442,14 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
         if let Some(dispose) = ppix_suite.Dispose {
             dispose(ppix_hand);
         }
+        release_ppix_suite();
+        release_suite();
         return aiUnknownError as prMALError;
     }
     *(*src_video).outFrame = ppix_hand;
 
+    release_ppix_suite();
+    release_suite();
     aiNoError as prMALError
 }
 
@@ -419,7 +458,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
 // -----------------------------------------------------------------------------
 
 unsafe fn do_decode(
-    importer_data: *mut ImporterData,
+    importer_data: &ImporterData,
     frame_number: i32,
     width: i32,
     height: i32,
@@ -434,18 +473,18 @@ unsafe fn do_decode(
     fake_rec.rowbytes   = rowbytes;
     fake_rec.pixformat  = pix_fmt;
     fake_rec.pix        = dst;
-    fake_rec.privatedata = importer_data as *mut c_void;
+    fake_rec.privatedata = importer_data as *const ImporterData as *mut c_void;
 
     crate::importer::image::handle_import_image(
-        importer_data as *mut c_void,
+        importer_data as *const ImporterData as *mut c_void,
         &mut fake_rec as *mut _ as *mut c_void,
     )
 }
 
-pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) -> prMALError {
-    let importer_data = param1 as *mut ImporterData;
+pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1: *mut c_void, param2: *mut c_void) -> prMALError {
+    let importer_data = param1 as *const ImporterData;
     let src_video = param2 as *mut imSourceVideoRec;
-    if importer_data.is_null() || src_video.is_null() {
+    if importer_data.is_null() || src_video.is_null() || std_parms.is_null() {
         return malUnknownError as prMALError;
     }
     
@@ -465,9 +504,8 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         }
     };
     
-    // Integer arithmetic for PrTime to frame conversion
-    const TICKS_PER_SEC: i64 = 254016000000;
-    let frame_number = ((frame_time * fps_num) / (fps_den * TICKS_PER_SEC)) as i32;
+    // i128 arithmetic for PrTime to frame conversion (avoids overflow on long clips)
+    let frame_number = pr_time_to_frame(frame_time, fps_num, fps_den);
     
     let mut chosen_fmt = PrPixelFormat_PrPixelFormat_BGRA_4444_8u;
     let mut chosen_width = 1920;
@@ -504,9 +542,6 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
     
     let width = chosen_width;
     let height = chosen_height;
-    
-    let std_parms = (*importer_data).std_parms;
-    if std_parms.is_null() { return malUnknownError as prMALError; }
     
     let sp_basic = (*std_parms).piSuites;
     if sp_basic.is_null() { return malUnknownError as prMALError; }
@@ -602,7 +637,7 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
         
-        let result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst);
+        let result = do_decode(&*importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst);
         release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
@@ -621,10 +656,22 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
     }
     
     let ppix_suite = &*(ppix_suite_ptr as *const PrSDKPPixSuite);
+    // Keep the suite acquired until all calls through `ppix_suite` are done.
+    let release_ppix_suite = || {
+        if let Some(rel) = (*sp_basic_suite).ReleaseSuite {
+            rel(ppix_suite_name.as_ptr() as *const i8, 1);
+        }
+    };
+
     let mut dst_ptr: *mut i8 = ptr::null_mut();
     let get_px_err = match ppix_suite.GetPixels {
         Some(f) => f(ppix_hand, PrPPixBufferAccess_PrPPixBufferAccess_ReadWrite, &mut dst_ptr),
-        None    => { release_suite(); return malUnknownError as prMALError; }
+        None    => {
+            if let Some(dispose) = ppix_suite.Dispose { dispose(ppix_hand); }
+            release_ppix_suite();
+            release_suite();
+            return malUnknownError as prMALError;
+        }
     };
     
     let mut rowbytes: i32 = 0;
@@ -633,25 +680,23 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         None    => 0,
     };
     
-    if let Some(rel) = (*sp_basic_suite).ReleaseSuite {
-        rel(ppix_suite_name.as_ptr() as *const i8, 1);
-    }
-    
     if get_px_err != 0 || dst_ptr.is_null() || rowbytes <= 0 {
         if let Some(dispose) = ppix_suite.Dispose {
             dispose(ppix_hand);
         }
+        release_ppix_suite();
         release_suite();
         return malUnknownError as prMALError;
     }
     
-    let decode_result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
-    release_suite();
+    let decode_result = do_decode(&*importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
     
     if decode_result != malNoError as prMALError {
         if let Some(dispose) = ppix_suite.Dispose {
             dispose(ppix_hand);
         }
+        release_ppix_suite();
+        release_suite();
         return malUnknownError as prMALError;
     }
     
@@ -659,9 +704,13 @@ pub unsafe fn handle_get_source_video(param1: *mut c_void, param2: *mut c_void) 
         if let Some(dispose) = ppix_suite.Dispose {
             dispose(ppix_hand);
         }
+        release_ppix_suite();
+        release_suite();
         return malUnknownError as prMALError;
     }
     *(*src_video).outFrame = ppix_hand;
     
+    release_ppix_suite();
+    release_suite();
     malNoError as prMALError
 }

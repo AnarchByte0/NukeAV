@@ -17,6 +17,7 @@ pub struct CachedMetadata {
     pub audio_sample_rate: f32,
     pub frame_rate: i64,
     pub vid_duration: i32,
+    pub vid_duration_frames: i64,
     pub aud_duration: i64,
 }
 
@@ -43,6 +44,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
             file_info.vidInfo.depth = if cached.bit_depth > 8 { 40 } else { 32 };
             file_info.vidInfo.frameRate = cached.frame_rate;
             file_info.vidDuration = cached.vid_duration;
+            file_info.vidDurationInFrames = cached.vid_duration_frames;
             file_info.hasAudio = if cached.has_audio { 1 } else { 0 };
             if cached.has_audio {
                 file_info.audInfo.numChannels = cached.audio_channels;
@@ -149,9 +151,14 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
 
     if duration_sec > 0.0 {
         let frames = duration_sec * fps;
-        file_info.vidDuration = frames as i32;
+        // vidDuration is 32-bit and expressed in the video timebase;
+        // vidDurationInFrames is the 64-bit frame count and takes precedence
+        // when non-zero. Keep both so long clips don't wrap.
+        file_info.vidDuration = frames.min(i32::MAX as f64) as i32;
+        file_info.vidDurationInFrames = frames.max(0.0) as i64;
     } else {
         file_info.vidDuration = 0;
+        file_info.vidDurationInFrames = 0;
     }
 
     if audio_stream_idx != -1 {
@@ -191,6 +198,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         audio_sample_rate: file_info.audInfo.sampleRate,
         frame_rate: file_info.vidInfo.frameRate,
         vid_duration: file_info.vidDuration,
+        vid_duration_frames: file_info.vidDurationInFrames,
         aud_duration: file_info.audDuration,
     };
     if let Ok(mut guard) = cache.lock() {

@@ -36,13 +36,29 @@ pub unsafe extern "C" fn get_format(
     *pix_fmts
 }
 
-pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void, param2: *mut c_void) -> prMALError {
+pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void, param2: *mut c_void) -> prMALError {
     let file_ref_ptr = param1 as *mut *mut c_void;
     let file_open = param2 as *mut imFileOpenRec8;
-    if file_open.is_null() {
+    if file_open.is_null() || file_ref_ptr.is_null() {
         return malUnknownError as prMALError;
     }
     let file_open = &mut *file_open;
+
+    // Premiere can call imOpenFile8 again for a file that was only "quieted"
+    // (imQuietFile keeps the private data alive). Reusing the existing
+    // ImporterData avoids leaking it and avoids spawning a second worker
+    // thread for the same file.
+    let existing = if !(*file_ref_ptr).is_null() {
+        *file_ref_ptr
+    } else {
+        file_open.privatedata
+    };
+    if !existing.is_null() {
+        file_open.privatedata = existing;
+        *file_ref_ptr = existing;
+        return malNoError as prMALError;
+    }
+
     let file_info = &file_open.fileinfo;
 
     let path_str = get_utf16_string(file_info.filepath);
@@ -159,10 +175,10 @@ pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void,
     crate::log_debug!("Selected HW Decoder: {}", chosen_hw_name);
 
     if avcodec_open2(codec_ctx, codec, ptr::null_mut()) < 0 {
-        // Null out the hw_device_ctx reference in codec_ctx before freeing to avoid double-free
-        // since codec_ctx.hw_device_ctx holds a ref-counted copy from av_buffer_ref (line 155)
+        // `(*codec_ctx).hw_device_ctx` holds its own ref-counted copy from
+        // `av_buffer_ref(hw_device_ctx)`, so `avcodec_free_context(&mut codec_ctx)`
+        // must unref it while `av_buffer_unref(&mut hw_device_ctx)` releases our local reference.
         if !hw_device_ctx.is_null() {
-            (*codec_ctx).hw_device_ctx = ptr::null_mut();
             av_buffer_unref(&mut hw_device_ctx);
         }
         avcodec_free_context(&mut codec_ctx);
@@ -295,14 +311,15 @@ pub unsafe fn handle_open_file8(std_parms: *mut imStdParms, param1: *mut c_void,
         cache,
         worker_tx,
         worker_thread: Some(worker_thread),
-        audio_buffer,
-        audio_buffer_start_sample: 0,
-        needs_first_pts: false,
+        audio: Mutex::new(AudioBufferState {
+            buffer: audio_buffer,
+            start_sample: 0,
+            needs_first_pts: false,
+        }),
         hw_device_ctx,
         last_decoded_frame: Mutex::new(-999999),
         temp_bgra64_buffer: Mutex::new(Vec::new()),
         sws_cache: Mutex::new(None),
-        std_parms,
     });
 
     let raw_data = Box::into_raw(importer_data);
@@ -317,10 +334,19 @@ pub unsafe fn handle_quiet_file(_param1: *mut c_void) -> prMALError {
     malNoError as prMALError
 }
 
-pub unsafe fn handle_close_file(param1: *mut c_void) -> prMALError {
+pub unsafe fn handle_close_file(file_ref_ptr: *mut c_void, param1: *mut c_void) -> prMALError {
     let file_ref = param1;
     if !file_ref.is_null() {
         let _ = Box::from_raw(file_ref as *mut ImporterData);
+    }
+    // The host keeps the imFileRef slot across open/close cycles. Clear it if
+    // it still points at the data we just freed, so a later imOpenFile8 does
+    // not treat it as live private data.
+    if !file_ref_ptr.is_null() {
+        let slot = file_ref_ptr as *mut *mut c_void;
+        if *slot == file_ref {
+            *slot = ptr::null_mut();
+        }
     }
     malNoError as prMALError
 }

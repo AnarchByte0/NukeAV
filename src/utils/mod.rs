@@ -4,7 +4,9 @@ pub mod exporter;
 pub use exporter::UIBuilder;
 
 use crate::prUTF16Char;
+use std::collections::HashMap;
 use std::os::raw::c_char;
+use std::sync::{Mutex, OnceLock};
 
 /// Copy a Rust string slice into a null-terminated raw C char buffer
 pub fn copy_c_str(src: &str, dst: &mut [c_char]) {
@@ -58,9 +60,25 @@ pub unsafe fn str_to_utf16(s: &str, out: *mut prUTF16Char, max_len: usize) {
     *out.add(i) = 0; // null-terminator
 }
 
-/// Allocate a persistent UTF-16 string on the heap and return a raw pointer
+/// Interned UTF-16 strings handed to the host.
+///
+/// The Adobe API keeps these pointers for the lifetime of the plugin, so they
+/// cannot be freed. Interning bounds the growth to the set of distinct strings
+/// instead of leaking a fresh allocation on every UI refresh.
+static UTF16_STRINGS: OnceLock<Mutex<HashMap<String, &'static [prUTF16Char]>>> = OnceLock::new();
+
+/// Return a persistent null-terminated UTF-16 string for `s`.
 pub fn leak_utf16(s: &str) -> *const prUTF16Char {
+    let cache = UTF16_STRINGS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+
+    if let Some(existing) = cache.get(s) {
+        return existing.as_ptr();
+    }
+
     let mut vec: Vec<prUTF16Char> = s.encode_utf16().collect();
     vec.push(0); // null-terminator
-    Box::leak(vec.into_boxed_slice()).as_ptr()
+    let leaked: &'static [prUTF16Char] = Box::leak(vec.into_boxed_slice());
+    cache.insert(s.to_owned(), leaked);
+    leaked.as_ptr()
 }

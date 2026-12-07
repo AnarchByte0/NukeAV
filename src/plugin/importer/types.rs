@@ -57,6 +57,14 @@ pub struct CachedSws {
 unsafe impl Send for CachedSws {}
 unsafe impl Sync for CachedSws {}
 
+/// Mutable audio decode state, owned behind a Mutex so importer callbacks
+/// only ever hold a shared reference to ImporterData.
+pub struct AudioBufferState {
+    pub buffer: Vec<Vec<f32>>,
+    pub start_sample: i64,
+    pub needs_first_pts: bool,
+}
+
 pub struct ImporterData {
     pub ffmpeg: Arc<Mutex<FFmpegContext>>,
     pub video_stream_idx: i32,
@@ -67,14 +75,11 @@ pub struct ImporterData {
     pub worker_tx: Sender<WorkerCommand>,
     pub worker_thread: Option<JoinHandle<()>>,
 
-    pub audio_buffer: Vec<Vec<f32>>,
-    pub audio_buffer_start_sample: i64,
-    pub needs_first_pts: bool,
+    pub audio: Mutex<AudioBufferState>,
     pub hw_device_ctx: *mut AVBufferRef,
     pub last_decoded_frame: Mutex<i32>,
     pub temp_bgra64_buffer: Mutex<Vec<u16>>,
     pub sws_cache: Mutex<Option<CachedSws>>,
-    pub std_parms: *mut crate::imStdParms,
 }
 
 impl Drop for ImporterData {

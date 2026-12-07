@@ -22,9 +22,21 @@ pub unsafe fn handle_export_selector(
     #[allow(non_upper_case_globals)]
     match selector as PrExportSelector {
         PrExportSelector_exSelStartup => handle_startup(param1),
-        PrExportSelector_exSelBeginInstance => malNoError as prMALError,
+        PrExportSelector_exSelBeginInstance => {
+            if !param1.is_null() {
+                let rec = &mut *(param1 as *mut exExporterInstanceRec);
+                rec.privateData = rec.fileType as usize as *mut c_void;
+            }
+            malNoError as prMALError
+        }
         PrExportSelector_exSelExport => handle_export(std_parms, param1),
-        PrExportSelector_exSelEndInstance => malNoError as prMALError,
+        PrExportSelector_exSelEndInstance => {
+            if !param1.is_null() {
+                let rec = &mut *(param1 as *mut exExporterInstanceRec);
+                rec.privateData = core::ptr::null_mut();
+            }
+            malNoError as prMALError
+        }
         PrExportSelector_exSelShutdown => malNoError as prMALError,
         PrExportSelector_exSelGenerateDefaultParams => handle_generate_default_params(std_parms, param1),
         PrExportSelector_exSelQueryOutputSettings => crate::exporter::query::handle_query_output_settings(std_parms, param1),

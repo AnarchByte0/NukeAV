@@ -4,6 +4,39 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::fs;
 
+/// vcpkg commit whose FFmpeg port is 8.0.1, matching the ABI major versions of
+/// the checked-in bindings in `src/ffi/ffmpeg.rs`. Override with `VCPKG_COMMIT`
+/// when regenerating the bindings against a different FFmpeg.
+const VCPKG_PINNED_COMMIT: &str = "f86152d27fbc290a4152ebd1cecc0bd9edaa9859";
+
+/// Check out the pinned vcpkg commit (or `VCPKG_COMMIT`). Returns false when
+/// the directory is not a git checkout or the checkout failed.
+fn checkout_vcpkg_commit(vcpkg_dir: &Path) -> bool {
+    let commit = env::var("VCPKG_COMMIT").unwrap_or_else(|_| VCPKG_PINNED_COMMIT.to_string());
+
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(vcpkg_dir)
+        .output()
+        && String::from_utf8_lossy(&output.stdout).trim() == commit
+    {
+        return true;
+    }
+
+    // Make sure the pinned object exists locally before detaching.
+    let _ = Command::new("git")
+        .args(["fetch", "origin", &commit])
+        .current_dir(vcpkg_dir)
+        .status();
+
+    let status = Command::new("git")
+        .args(["checkout", "--detach", &commit])
+        .current_dir(vcpkg_dir)
+        .status();
+
+    matches!(status, Ok(s) if s.success())
+}
+
 fn hack_portfile(vcpkg_dir: &Path) {
     let portfile = vcpkg_dir.join("ports").join("ffmpeg").join("portfile.cmake");
     
@@ -15,13 +48,60 @@ fn hack_portfile(vcpkg_dir: &Path) {
 
     let content = fs::read_to_string(&portfile).unwrap();
     
-    let minimal_flags = "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,av1_cuvid,av1_qsv,aac,opus --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,av1_nvenc,hevc_nvenc,h264_nvenc,av1_amf,hevc_amf,h264_amf,av1_qsv,aac,opus --enable-parser=vp8,vp9,av1,aac,opus --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2 --enable-muxer=webm,matroska,mp4,mov,ipod --enable-protocol=file";
+    let minimal_flags = "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,av1_cuvid,av1_qsv,aac,opus --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,av1_nvenc,hevc_nvenc,h264_nvenc,av1_amf,hevc_amf,h264_amf,av1_qsv,aac,opus,pcm_s16le --enable-parser=vp8,vp9,av1,aac,opus --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2 --enable-muxer=webm,matroska,mp4,mov,ipod --enable-protocol=file";
     
     let new_content = content.replace(
         "set(OPTIONS \"--enable-pic",
         &format!("set(OPTIONS \"{} --enable-pic", minimal_flags)
     );
     fs::write(&portfile, new_content).unwrap();
+}
+
+/// `src/ffi/ffmpeg.rs` contains hand-maintained bindings generated against
+/// FFmpeg 8.0. vcpkg tracks upstream HEAD, so a newer FFmpeg would silently
+/// change struct layouts (AVFormatContext/AVCodecContext/AVFrame) and cause UB.
+/// Fail loudly instead of building an incompatible plugin.
+fn verify_ffmpeg_bindings(vcpkg_dir: &Path, triplet: &str) {
+    let include = vcpkg_dir.join("installed").join(triplet).join("include");
+    if !include.exists() {
+        return;
+    }
+
+    let expected: &[(&str, &str, u32)] = &[
+        ("libavcodec", "LIBAVCODEC_VERSION_MAJOR", 62),
+        ("libavformat", "LIBAVFORMAT_VERSION_MAJOR", 62),
+        ("libavutil", "LIBAVUTIL_VERSION_MAJOR", 60),
+        ("libswscale", "LIBSWSCALE_VERSION_MAJOR", 9),
+        ("libswresample", "LIBSWRESAMPLE_VERSION_MAJOR", 6),
+    ];
+
+    for &(lib, define, expected_major) in expected {
+        let mut found = None;
+        for header in ["version_major.h", "version.h"] {
+            let path = include.join(lib).join(header);
+            let Ok(content) = fs::read_to_string(&path) else { continue };
+            for line in content.lines() {
+                let mut parts = line.split_whitespace();
+                if parts.next() == Some("#define")
+                    && parts.next() == Some(define)
+                {
+                    found = parts.next().and_then(|v| v.parse::<u32>().ok());
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        if let Some(major) = found
+            && major != expected_major
+        {
+            panic!(
+                "FFmpeg ABI mismatch: vcpkg installed {lib} major version {major}, but \
+                 src/ffi/ffmpeg.rs targets FFmpeg 8.0 ({lib} major {expected_major}). \
+                 Pin the FFmpeg port in vcpkg or regenerate the bindings before building."
+            );
+        }
+    }
 }
 
 fn run_command_streaming(cmd_program: &Path, cmd_args: &[&str], current_dir: &Path) -> std::process::ExitStatus {
@@ -297,6 +377,12 @@ fn main() {
             .status().unwrap();
         if !status.success() { panic!("Failed to clone vcpkg"); }
 
+        // vcpkg HEAD tracks a newer FFmpeg than our checked-in bindings
+        // support, so build against a known-good commit.
+        if !checkout_vcpkg_commit(&vcpkg_dir) {
+            panic!("Failed to check out pinned vcpkg commit {}", VCPKG_PINNED_COMMIT);
+        }
+
         let bootstrap_status = if target_os == "windows" {
             Command::new("cmd")
                 .args(["/C", "bootstrap-vcpkg.bat"])
@@ -347,20 +433,17 @@ fn main() {
             panic!("Failed to install ffmpeg via vcpkg");
         }
     } else if env::var("SKIP_FFMPEG_UPDATE").is_err() {
-        // --- AUTOMATIC FFMPEG UPDATE ---
-        eprintln!("Checking for FFmpeg updates in vcpkg...");
+        // --- PINNED VCPKG UPDATE ---
+        eprintln!("Checking out pinned vcpkg commit for FFmpeg...");
         
         let _ = Command::new("git")
             .args(["checkout", "--", "ports/ffmpeg/portfile.cmake"])
             .current_dir(&vcpkg_dir)
             .status();
 
-        let pull_status = Command::new("git")
-            .args(["pull"])
-            .current_dir(&vcpkg_dir)
-            .status().unwrap();
+        let checkout_status = checkout_vcpkg_commit(&vcpkg_dir);
 
-        if pull_status.success() {
+        if checkout_status {
             hack_portfile(&vcpkg_dir);
 
             let vcpkg_binary = if target_os == "windows" {
@@ -381,11 +464,12 @@ fn main() {
                 println!("cargo:warning=Could not update FFmpeg; checking the existing installation.");
             }
         } else {
-            println!("cargo:warning=Could not update vcpkg; using the existing FFmpeg installation.");
+            println!("cargo:warning=Could not check out the pinned vcpkg commit; using the existing FFmpeg installation.");
         }
     }
 
     if !skip_ffmpeg_build {
+        verify_ffmpeg_bindings(&vcpkg_dir, triplet);
         unsafe {
             if env::var("VCPKG_ROOT").is_err() {
                 env::set_var("VCPKG_ROOT", &vcpkg_dir);

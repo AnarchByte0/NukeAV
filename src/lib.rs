@@ -30,13 +30,16 @@ fn get_log_file() -> MutexGuard<'static, Option<std::fs::File>> {
 
 #[macro_export]
 macro_rules! log_debug {
-    ($($arg:tt)*) => {
+    // The extra block is required: without it the MutexGuard would live until
+    // the end of the enclosing function, and a second log_debug! call in the
+    // same function would deadlock on the non-reentrant std::sync::Mutex.
+    ($($arg:tt)*) => {{
         let mut guard = $crate::get_log_file();
         if let Some(file) = guard.as_mut() {
             let _ = std::io::Write::write_all(file, format!($($arg)*).as_bytes());
             let _ = std::io::Write::write_all(file, b"\n");
         }
-    };
+    }};
 }
 
 pub mod plugin;

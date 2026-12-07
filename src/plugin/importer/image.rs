@@ -230,7 +230,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
     if file_ref.is_null() {
         return malUnknownError as prMALError;
     }
-    let importer_data = &mut *(file_ref as *mut ImporterData);
+    let importer_data = &*(file_ref as *const ImporterData);
 
     let import_image = param2 as *mut imImportImageRec;
     if import_image.is_null() {
@@ -362,8 +362,11 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
     if target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f
         || target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_16u
     {
-        let num_pixels = (import_image.dstWidth * import_image.dstHeight) as usize;
-        let mut temp_buf = importer_data.temp_bgra64_buffer.lock().unwrap();
+        let width = import_image.dstWidth;
+        let height = import_image.dstHeight;
+        let num_pixels = (width * height) as usize;
+        let row_values = (width * 4) as usize;
+        let mut temp_buf = importer_data.temp_bgra64_buffer.lock().unwrap_or_else(|e| e.into_inner());
         // Pre-allocate with capacity for max expected resolution (8K = 7680x4320 = 33M pixels)
         // Cap at 8K to avoid excessive memory: 7680*4320*4 = 132M elements * 2 bytes = 264MB
         const MAX_PIXELS: usize = 7680 * 4320;
@@ -376,22 +379,28 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
             temp_buf.resize(num_pixels * 4, 0);
         }
 
-        let row_elements = (import_image.dstWidth * 4) as usize;
-        let dest_start = temp_buf.as_mut_ptr().add((import_image.dstHeight - 1) as usize * row_elements);
+        let dest_start = temp_buf.as_mut_ptr().add((height - 1) as usize * row_values);
         let mut dest_data: [*mut u8; 4] = [dest_start as *mut u8, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
-        let mut dest_linesize: [i32; 4] = [-(import_image.dstWidth * 8), 0, 0, 0];
+        let mut dest_linesize: [i32; 4] = [-(width * 8), 0, 0, 0];
 
         let sws_success = run_sws(AV_PIX_FMT_BGRA64LE, &mut dest_data, &mut dest_linesize);
-        drop(temp_buf); // Release mutable borrow before immutable borrow
 
-        if sws_success {
-            let temp_buf = importer_data.temp_bgra64_buffer.lock().unwrap();
-            if target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f {
-                let dest_slice = core::slice::from_raw_parts_mut(import_image.pix as *mut f32, num_pixels * 4);
-                crate::plugin::shared::bgra64_to_f32(&temp_buf[..num_pixels * 4], dest_slice);
-            } else {
-                let dest_slice = core::slice::from_raw_parts_mut(import_image.pix as *mut u16, num_pixels * 4);
-                crate::plugin::shared::bgra64_to_u16_shift(&temp_buf[..num_pixels * 4], dest_slice);
+        // Keep the buffer locked during conversion: dropping the guard here
+        // would let another aiGetFrame call resize and overwrite it.
+        let rowbytes = import_image.rowbytes.max(0) as usize;
+        if sws_success && rowbytes > 0 {
+            for row in 0..height as usize {
+                let src = &temp_buf[row * row_values..(row + 1) * row_values];
+                let dst_row = (import_image.pix as *mut u8).add(row * rowbytes);
+                if target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f {
+                    let elems = (rowbytes / std::mem::size_of::<f32>()).min(row_values);
+                    let dest_slice = core::slice::from_raw_parts_mut(dst_row as *mut f32, elems);
+                    crate::plugin::shared::bgra64_to_f32(&src[..elems], dest_slice);
+                } else {
+                    let elems = (rowbytes / std::mem::size_of::<u16>()).min(row_values);
+                    let dest_slice = core::slice::from_raw_parts_mut(dst_row as *mut u16, elems);
+                    crate::plugin::shared::bgra64_to_u16_shift(&src[..elems], dest_slice);
+                }
             }
             return_error = malNoError as prMALError;
         }
