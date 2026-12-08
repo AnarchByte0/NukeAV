@@ -65,15 +65,22 @@ pub struct AudioBufferState {
     pub needs_first_pts: bool,
 }
 
-pub struct ImporterData {
+/// State shared between the synchronous importer instance and any async
+/// importer created from it. The async importer owns an `Arc` clone, so it
+/// stays valid after the host closes the synchronous file instance (the SDK
+/// explicitly requires async private data not to link to the standard
+/// importer).
+pub struct ImporterShared {
     pub ffmpeg: Arc<Mutex<FFmpegContext>>,
     pub video_stream_idx: i32,
     pub audio_stream_idx: i32,
-    
+    /// Channel count reported to the host in imGetInfo8.
+    pub audio_channels: i32,
+
     // Threading and Cache
     pub cache: Arc<(Mutex<CacheState>, Condvar)>,
     pub worker_tx: Sender<WorkerCommand>,
-    pub worker_thread: Option<JoinHandle<()>>,
+    pub worker_thread: Mutex<Option<JoinHandle<()>>>,
 
     pub audio: Mutex<AudioBufferState>,
     pub hw_device_ctx: *mut AVBufferRef,
@@ -81,12 +88,24 @@ pub struct ImporterData {
     pub temp_bgra64_buffer: Mutex<Vec<u16>>,
     pub sws_cache: Mutex<Option<CachedSws>>,
 }
+unsafe impl Send for ImporterShared {}
+unsafe impl Sync for ImporterShared {}
 
-impl Drop for ImporterData {
+/// Per-file instance data owned by the host.
+pub struct ImporterData {
+    pub shared: Arc<ImporterShared>,
+}
+
+impl Drop for ImporterShared {
     fn drop(&mut self) {
         // Stop background thread
         let _ = self.worker_tx.send(WorkerCommand::Terminate);
-        if let Some(handle) = self.worker_thread.take() {
+        if let Some(handle) = self
+            .worker_thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
             let _ = handle.join();
         }
 

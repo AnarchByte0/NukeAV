@@ -35,17 +35,15 @@ jobs:
         path: |
           target/vcpkg
           target/release/build
-        key: ${{ runner.os }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}
-        restore-keys: |
-          ${{ runner.os }}-vcpkg-
+        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
       uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
-        key: ${{ runner.os }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
+        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
         restore-keys: |
-          ${{ runner.os }}-vcpkg-binaries-
+          ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -106,17 +104,15 @@ jobs:
         path: |
           target/vcpkg
           target/release/build
-        key: ${{ runner.os }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}
-        restore-keys: |
-          ${{ runner.os }}-vcpkg-
+        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
       uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
-        key: ${{ runner.os }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
+        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
         restore-keys: |
-          ${{ runner.os }}-vcpkg-binaries-
+          ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable

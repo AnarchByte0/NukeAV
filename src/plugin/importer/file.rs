@@ -79,7 +79,9 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     let mut video_stream_idx = -1;
     for i in 0..(*fmt_ctx).nb_streams {
         let stream = *(*fmt_ctx).streams.add(i as usize);
-        if (*(*stream).codecpar).codec_type == AVMEDIA_TYPE_VIDEO {
+        if (*(*stream).codecpar).codec_type == AVMEDIA_TYPE_VIDEO
+            && ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) == 0
+        {
             video_stream_idx = i as i32;
             break;
         }
@@ -304,13 +306,21 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         crate::importer::image::worker_thread_loop(ffmpeg_clone, video_stream_idx_val, cache_clone, rx);
     });
 
-    let importer_data = Box::new(ImporterData {
+    let audio_channels = if audio_stream_idx != -1 {
+        let stream = *(*fmt_ctx).streams.add(audio_stream_idx as usize);
+        (*(*stream).codecpar).ch_layout.nb_channels
+    } else {
+        0
+    };
+
+    let shared = Arc::new(ImporterShared {
         ffmpeg: ffmpeg_ctx,
         video_stream_idx,
         audio_stream_idx,
+        audio_channels,
         cache,
         worker_tx,
-        worker_thread: Some(worker_thread),
+        worker_thread: Mutex::new(Some(worker_thread)),
         audio: Mutex::new(AudioBufferState {
             buffer: audio_buffer,
             start_sample: 0,
@@ -321,6 +331,8 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         temp_bgra64_buffer: Mutex::new(Vec::new()),
         sws_cache: Mutex::new(None),
     });
+
+    let importer_data = Box::new(ImporterData { shared });
 
     let raw_data = Box::into_raw(importer_data);
     file_open.privatedata = raw_data as *mut c_void;

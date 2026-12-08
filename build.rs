@@ -9,6 +9,17 @@ use std::fs;
 /// built. Override with `VCPKG_COMMIT` to test another port version.
 const VCPKG_PINNED_COMMIT: &str = "2b79905aad2ce7189465c685f90636347f3ba767";
 
+/// Treat empty/0/false as "disabled" instead of "set".
+fn env_flag(name: &str) -> bool {
+    match env::var(name) {
+        Ok(value) => {
+            let value = value.trim();
+            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+        }
+        Err(_) => false,
+    }
+}
+
 /// Check out the pinned vcpkg commit (or `VCPKG_COMMIT`). Returns false when
 /// the directory is not a git checkout or the checkout failed.
 fn checkout_vcpkg_commit(vcpkg_dir: &Path) -> bool {
@@ -54,6 +65,12 @@ fn hack_portfile(vcpkg_dir: &Path) {
         "set(OPTIONS \"--enable-pic",
         &format!("set(OPTIONS \"{} --enable-pic", minimal_flags)
     );
+    if new_content == content {
+        panic!(
+            "FFmpeg portfile patch did not apply: expected `set(OPTIONS \"--enable-pic` in {}",
+            portfile.display()
+        );
+    }
     fs::write(&portfile, new_content).unwrap();
 }
 
@@ -71,8 +88,13 @@ const FFMPEG_WRAPPER_HEADER: &str = r#"
 #include <libswresample/swresample.h>
 "#;
 
-fn ffmpeg_include_dir(vcpkg_dir: &Path, triplet: &str) -> Option<PathBuf> {
-    if let Ok(dir) = env::var("FFMPEG_INCLUDE_DIR") {
+fn ffmpeg_include_dir(vcpkg_dir: &Path, triplet: &str, allow_env_override: bool) -> Option<PathBuf> {
+    // Only honor FFMPEG_INCLUDE_DIR when no FFmpeg is being built/linked
+    // (SKIP_FFMPEG_BUILD): otherwise bindings could come from a different
+    // FFmpeg than the one vcpkg links against.
+    if allow_env_override
+        && let Ok(dir) = env::var("FFMPEG_INCLUDE_DIR")
+    {
         let path = PathBuf::from(dir);
         if path.join("libavcodec").join("avcodec.h").exists() {
             return Some(path);
@@ -234,6 +256,18 @@ fn main() {
 
     println!("cargo:rerun-if-changed=src/ffi/wrapper.hpp");
     println!("cargo:rerun-if-changed=src/ffi/ffmpeg_bindings_cache.rs");
+    for var in [
+        "SKIP_FFMPEG_BUILD",
+        "SKIP_FFMPEG_UPDATE",
+        "VCPKG_COMMIT",
+        "VCPKG_ROOT",
+        "FFMPEG_INCLUDE_DIR",
+        "ADOBE_SDK_DIR",
+        "VCPKG_DEFAULT_BINARY_CACHE",
+        "LIBCLANG_PATH",
+    ] {
+        println!("cargo:rerun-if-env-changed={}", var);
+    }
     
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let manifest_dir = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -267,24 +301,42 @@ fn main() {
         PathBuf::from(custom_dir)
     } else {
         let manifest_sdk = PathBuf::from(&manifest_dir).join("sdk");
-        let adobe_sdk_dir = out_dir.join("Adobe_Premiere_Pro_SDK");
-        find_sdk_headers(&manifest_sdk)
-            .or_else(|| find_sdk_headers(&adobe_sdk_dir))
-            .unwrap_or_else(|| {
-                let mut zip_path = manifest_sdk.join("Premiere Pro 26.0 C++ SDK Windows.zip");
-                if !zip_path.exists() {
-                    zip_path = manifest_sdk.join("Premiere Pro 26.0 C++ SDK Mac.zip");
-                }
-                if !zip_path.exists()
-                    && let Ok(entries) = fs::read_dir(&manifest_sdk)
-                        && let Some(any_zip) = entries
-                            .flatten()
-                            .map(|e| e.path())
-                            .find(|p| p.extension().and_then(|e| e.to_str()) == Some("zip"))
-                        {
-                            zip_path = any_zip;
-                        }
+        println!("cargo:rerun-if-changed={}", manifest_sdk.display());
 
+        find_sdk_headers(&manifest_sdk).unwrap_or_else(|| {
+            let mut zip_path = manifest_sdk.join("Premiere Pro 26.0 C++ SDK Windows.zip");
+            if !zip_path.exists() {
+                zip_path = manifest_sdk.join("Premiere Pro 26.0 C++ SDK Mac.zip");
+            }
+            if !zip_path.exists()
+                && let Ok(entries) = fs::read_dir(&manifest_sdk)
+                    && let Some(any_zip) = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .find(|p| p.extension().and_then(|e| e.to_str()) == Some("zip"))
+                    {
+                        zip_path = any_zip;
+                    }
+
+            // Key the extraction directory by the zip's size+mtime so that
+            // replacing the SDK zip actually takes effect.
+            let meta = fs::metadata(&zip_path).expect("Failed to stat Adobe SDK zip in sdk/");
+            let modified = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let adobe_sdk_dir = out_dir.join(format!(
+                "Adobe_Premiere_Pro_SDK_{:x}_{:x}",
+                meta.len(),
+                modified
+            ));
+
+            find_sdk_headers(&adobe_sdk_dir).unwrap_or_else(|| {
+                if adobe_sdk_dir.exists() {
+                    let _ = fs::remove_dir_all(&adobe_sdk_dir);
+                }
                 fs::create_dir_all(&adobe_sdk_dir).unwrap();
 
                 let file = std::fs::File::open(&zip_path).expect("Failed to open Adobe SDK zip in sdk/");
@@ -294,6 +346,7 @@ fn main() {
                 find_sdk_headers(&adobe_sdk_dir)
                     .expect("Adobe SDK: no Headers directory containing PrSDKImport.h found after extraction")
             })
+        })
     };
 
     // 2. Generate Premiere Pro Bindings
@@ -376,9 +429,21 @@ fn main() {
         out_dir.join("vcpkg")
     };
     
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     let triplet = if target_os == "windows" {
-        // Keep FFmpeg static and use the same MSVC runtime as Rust.
-        "x64-windows-static-md"
+        // Match the triplet to the Rust target instead of always using x64/MSVC.
+        match (target_arch.as_str(), target_env.as_str()) {
+            ("x86_64", "msvc") => "x64-windows-static-md",
+            ("x86", "msvc") => "x86-windows-static-md",
+            ("aarch64", "msvc") => "arm64-windows-static-md",
+            ("x86_64", "gnu") => "x64-mingw-static",
+            ("x86", "gnu") => "x86-mingw-static",
+            ("aarch64", "gnu") => "arm64-mingw-static",
+            _ => panic!(
+                "Unsupported Windows target: arch={} env={}",
+                target_arch, target_env
+            ),
+        }
     } else if target_os == "macos" {
         if target_arch == "aarch64" {
             "arm64-osx"
@@ -407,7 +472,7 @@ fn main() {
         "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom]"
     };
 
-    let skip_ffmpeg_build = env::var("SKIP_FFMPEG_BUILD").is_ok();
+    let skip_ffmpeg_build = env_flag("SKIP_FFMPEG_BUILD");
 
     if skip_ffmpeg_build {
         eprintln!("SKIP_FFMPEG_BUILD is set. Skipping vcpkg compilation.");
@@ -474,7 +539,7 @@ fn main() {
         if !status.success() {
             panic!("Failed to install ffmpeg via vcpkg");
         }
-    } else if env::var("SKIP_FFMPEG_UPDATE").is_err() {
+    } else if !env_flag("SKIP_FFMPEG_UPDATE") {
         // --- PINNED VCPKG UPDATE ---
         eprintln!("Checking out pinned vcpkg commit for FFmpeg...");
         
@@ -512,7 +577,11 @@ fn main() {
 
     // Bindings come from the actual headers vcpkg installed. SKIP_FFMPEG_BUILD
     // falls back to the checked-in FFmpeg 9 cache for local type-checking.
-    match ffmpeg_include_dir(&vcpkg_dir, triplet) {
+    let vcpkg_include = vcpkg_dir.join("installed").join(triplet).join("include");
+    if vcpkg_include.exists() {
+        println!("cargo:rerun-if-changed={}", vcpkg_include.display());
+    }
+    match ffmpeg_include_dir(&vcpkg_dir, triplet, skip_ffmpeg_build) {
         Some(include_dir) => generate_ffmpeg_bindings(&include_dir, &out_dir),
         None if skip_ffmpeg_build => {
             let fallback = PathBuf::from(&manifest_dir)

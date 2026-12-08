@@ -114,14 +114,30 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                         if let Some(get_param_value) = param_suite.GetParamValue {
                             get_param_value(export_rec.exporterPluginID, 0, ADBEVideoFPS.as_ptr() as *const c_char, &mut val);
                         }
-                        let ticks_per_frame = val.value.__bindgen_anon_1.timeValue;
-                        log_debug(&format!("ticks_per_frame: {}", ticks_per_frame));
+                        const TICKS_PER_SEC: i64 = 254_016_000_000;
+                        let ticks_per_frame_raw = val.value.__bindgen_anon_1.timeValue;
+                        // 0 = failed query, -1 = "Custom" sentinel. The render
+                        // loop advances by this value, so a non-positive value
+                        // would hang the export forever.
+                        let ticks_per_frame = if ticks_per_frame_raw > 0 {
+                            ticks_per_frame_raw
+                        } else {
+                            TICKS_PER_SEC / 30
+                        };
+                        log_debug(&format!("ticks_per_frame: {} (raw {})", ticks_per_frame, ticks_per_frame_raw));
                         
                         // 2. Init Renderer
                         let mut video_render_id: csSDK_uint32 = 0;
+                        let mut video_renderer_ready = false;
                         if let Some(make_renderer) = render_suite.MakeVideoRenderer {
                             let err = make_renderer(export_rec.exporterPluginID, &mut video_render_id, ticks_per_frame);
                             log_debug(&format!("MakeVideoRenderer result: {}, render_id: {}", err, video_render_id));
+                            if err == 0 {
+                                video_renderer_ready = true;
+                            }
+                        }
+                        if !video_renderer_ready {
+                            export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
                         }
                         
                         // 3. Acquire File Suite & PPix Suite
@@ -148,6 +164,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut encoder_choice = 0;
                             let mut width = 1920;
                             let mut height = 1080;
+                            let mut par_num = 1;
+                            let mut par_den = 1;
                             let mut target_bitrate = 10.0;
                             let mut quality = 30.0; // sane fallback for QP/CQ modes
                             let mut sample_rate = 48000.0;
@@ -181,6 +199,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 width = val.value.__bindgen_anon_1.intValue;
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEVideoHeight.as_ptr() as *const c_char, &mut val);
                                 height = val.value.__bindgen_anon_1.intValue;
+                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoAspect.as_ptr() as *const c_char, &mut val);
+                                let ratio = val.value.__bindgen_anon_1.ratioValue;
+                                if ratio.numerator > 0 && ratio.denominator > 0 {
+                                    par_num = ratio.numerator;
+                                    par_den = ratio.denominator;
+                                }
                                 get_param_value(export_rec.exporterPluginID, 0, ADBEVideoBitrateEncoding.as_ptr() as *const c_char, &mut val);
                                 bitrate_mode = val.value.__bindgen_anon_1.intValue;
 
@@ -293,10 +317,18 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                  _ => &["libaom-av1"],
                              };
 
-                            let audio_codec = match audio_codec_choice {
-                                1 => "opus",
-                                2 => "pcm_s16le",
-                                _ => "aac",
+                            // WebM only accepts Vorbis/Opus audio.
+                            let audio_codec = if container_choice == 7 {
+                                if audio_codec_choice != 1 {
+                                    log_debug("WebM container requires Opus audio; overriding selected codec");
+                                }
+                                "opus"
+                            } else {
+                                match audio_codec_choice {
+                                    1 => "opus",
+                                    2 => "pcm_s16le",
+                                    _ => "aac",
+                                }
                             };
 
                             let audio_enabled = export_rec.exportAudio != 0;
@@ -335,6 +367,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                     log_debug(&format!("MakeAudioRenderer result: {}, audio_render_id: {}", err, audio_render_id));
                                     if err == 0 {
                                         audio_render_initialized = true;
+                                    } else {
+                                        // Audio was requested; exporting video-only
+                                        // without telling the user is wrong.
+                                        export_error = Some(PrExportReturnValue_exportReturn_ErrAudioEncoderConfiguration as prMALError);
                                     }
                                 }
                             }
@@ -350,8 +386,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
 
                             // FPS as rational: fps = TICKS_PER_SEC / ticks_per_frame
                             // Use integer arithmetic to avoid precision loss
-                            const TICKS_PER_SEC: i64 = 254016000000;
-                            let fps_den_raw = if ticks_per_frame > 0 { ticks_per_frame as i64 } else { TICKS_PER_SEC / 30 };
+                            let fps_den_raw = ticks_per_frame as i64;
                             // Reduce to a small exact rational (e.g. 30000/1001)
                             // so it fits AVRational and preserves 29.97, 23.976, ...
                             let g = gcd(TICKS_PER_SEC, fps_den_raw);
@@ -378,7 +413,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                         let mut stats_in_buffer = Vec::<u8>::new();
                                         let mut pass_num = 1;
 
-                                        while pass_num <= total_passes {
+                                        while pass_num <= total_passes && export_error.is_none() {
                                             let current_stats_in = if pass_num == 2 { Some(stats_in_buffer.as_slice()) } else { None };
                                             let mut encoder_result: Result<crate::exporter::ffmpeg::FFmpegEncoder, String> = Err("No video encoder candidates".into());
 
@@ -396,6 +431,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         height,
                                                         fps_num as i32,
                                                         fps_den as i32,
+                                                        par_num,
+                                                        par_den,
                                                         (target_bitrate * 1000000.0) as i64,
                                                         quality,
                                                         enable_audio_this_pass,
@@ -443,6 +480,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     height,
                                                     fps_num as i32,
                                                     fps_den as i32,
+                                                    par_num,
+                                                    par_den,
                                                     (target_bitrate * 1000000.0) as i64,
                                                     quality,
                                                     audio_render_initialized && multiplexer_choice != 2 && pass_num == total_passes,
@@ -477,12 +516,20 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                 log_debug("FFmpegEncoder initialized successfully");
                                                 // Render Loop
                                                 let mut current_time = export_rec.startTime;
-                                                let pixel_format = if colorspace == 1 || colorspace == 2 {
+                                                let wants_hdr = colorspace == 1 || colorspace == 2;
+                                                let pixel_format = if wants_hdr {
                                                     PrPixelFormat_PrPixelFormat_BGRA_4444_32f
                                                 } else {
                                                     PrPixelFormat_PrPixelFormat_BGRA_4444_8u
                                                 };
-                                                let pixel_formats = [pixel_format];
+                                                // The SDK requires the requested format array to
+                                                // end with BGRA_4444_8u; the host may fall back to it.
+                                                let pixel_formats = [
+                                                    pixel_format,
+                                                    PrPixelFormat_PrPixelFormat_BGRA_4444_8u,
+                                                ];
+                                                let pixel_format_count = if wants_hdr { 2 } else { 1 };
+                                                let mut hdr_f32_buffer: Vec<f32> = Vec::new();
                                                 let mut frame_index = 0;
                                                 let mut total_audio_samples_requested = 0;
                                                 let mut export_aborted = false;
@@ -514,14 +561,17 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     }
                                                 }
                                                 
-                                                while current_time < export_rec.endTime {
+                                                while current_time < export_rec.endTime
+                                                    && export_error.is_none()
+                                                    && !export_aborted
+                                                {
                                                     let mut render_params: SequenceRender_ParamsRec = core::mem::zeroed();
                                                     render_params.inRequestedPixelFormatArray = pixel_formats.as_ptr();
-                                                    render_params.inRequestedPixelFormatArrayCount = 1;
+                                                    render_params.inRequestedPixelFormatArrayCount = pixel_format_count;
                                                     render_params.inWidth = width;
                                                     render_params.inHeight = height;
-                                                    render_params.inPixelAspectRatioNumerator = 1;
-                                                    render_params.inPixelAspectRatioDenominator = 1;
+                                                    render_params.inPixelAspectRatioNumerator = par_num;
+                                                    render_params.inPixelAspectRatioDenominator = par_den;
                                                     render_params.inRenderQuality = PrRenderQuality_kPrRenderQuality_High;
                                                     render_params.inDeinterlaceQuality = PrRenderQuality_kPrRenderQuality_High;
                                                     
@@ -546,9 +596,19 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                             if let Some(get_row_bytes) = ppix_suite.GetRowBytes {
                                                                 get_row_bytes(get_frame_return.outFrame, &mut row_bytes);
                                                             }
+
+                                                            // The host may fall back to 8u even when HDR
+                                                            // was requested; check what we actually got.
+                                                            let mut actual_format = pixel_format;
+                                                            if let Some(get_format) = ppix_suite.GetPixelFormat {
+                                                                get_format(get_frame_return.outFrame, &mut actual_format);
+                                                            }
                                                             
-                                                            if !pixel_ptr.is_null() {
-                                                                let frame_size = (row_bytes * height) as usize;
+                                                            // GetRowBytes may legally return a negative
+                                                            // stride; the slice below assumes top-down
+                                                            // positive rows, so reject it instead of UB.
+                                                            if !pixel_ptr.is_null() && row_bytes > 0 && height > 0 {
+                                                                let frame_size = (row_bytes as usize) * (height as usize);
                                                                 let pixel_slice = core::slice::from_raw_parts(pixel_ptr as *const u8, frame_size);
                                                                 
                                                                 let mut audio_samples: Option<Vec<Vec<f32>>> = None;
@@ -576,8 +636,37 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                     }
                                                                 }
  
-                                                                if let Err(e) = encoder.encode_frame(Some((pixel_slice, row_bytes)), audio_samples.as_deref()) {
+                                                                // If HDR was requested but the host returned 8-bit
+                                                                // BGRA, expand it to float instead of
+                                                                // reinterpreting bytes as f32.
+                                                                let (frame_ptr, frame_len, frame_row_bytes) = if wants_hdr
+                                                                    && actual_format == PrPixelFormat_PrPixelFormat_BGRA_4444_8u
+                                                                    && row_bytes as usize >= (width * 4) as usize
+                                                                {
+                                                                    let row_elems = (width * 4) as usize;
+                                                                    hdr_f32_buffer.resize(height as usize * row_elems, 0.0);
+                                                                    for row in 0..height as usize {
+                                                                        let src_start = row * row_bytes as usize;
+                                                                        let src = &pixel_slice[src_start..src_start + row_elems];
+                                                                        let dst = &mut hdr_f32_buffer[row * row_elems..(row + 1) * row_elems];
+                                                                        for i in 0..row_elems {
+                                                                            dst[i] = src[i] as f32 / 255.0;
+                                                                        }
+                                                                    }
+                                                                    (
+                                                                        hdr_f32_buffer.as_ptr() as *const u8,
+                                                                        hdr_f32_buffer.len() * std::mem::size_of::<f32>(),
+                                                                        width * 16,
+                                                                    )
+                                                                } else {
+                                                                    (pixel_slice.as_ptr(), pixel_slice.len(), row_bytes)
+                                                                };
+                                                                let frame_slice = core::slice::from_raw_parts(frame_ptr, frame_len);
+
+                                                                if let Err(e) = encoder.encode_frame(Some((frame_slice, frame_row_bytes)), audio_samples.as_deref()) {
                                                                     log_debug(&format!("Error during encode_frame: {}", e));
+                                                                    crate::log_debug!("Export error during encode_frame: {}", e);
+                                                                    export_error = Some(PrExportReturnValue_exportReturn_ErrVideoEncoder as prMALError);
                                                                 }
 
                                                                 if let Some(suite) = progress_suite {
@@ -653,6 +742,14 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                         }
                                                                     }
                                                                 }
+                                                            } else {
+                                                                crate::log_debug!(
+                                                                    "Export error: invalid frame geometry (pixel_ptr={:?}, row_bytes={}, height={})",
+                                                                    pixel_ptr,
+                                                                    row_bytes,
+                                                                    height
+                                                                );
+                                                                export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
                                                             }
                                                             
                                                             if let Some(dispose) = ppix_suite.Dispose {
@@ -660,7 +757,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                             }
                                                         } else {
                                                             log_debug(&format!("RenderVideoFrame failed or outFrame is null: error {}", err));
+                                                            crate::log_debug!("Export error: RenderVideoFrame failed with {}", err);
+                                                            export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
                                                         }
+                                                    } else {
+                                                        crate::log_debug!("Export error: SequenceRenderSuite has no RenderVideoFrame");
+                                                        export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
                                                     }
                                                     if export_aborted {
                                                         break;
@@ -697,16 +799,19 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                         pass_num += 1;
                                     } // while pass_num
                                     
-                                    if audio_render_initialized {
-                                        let audio_suite = &*(audio_suite_ptr as *const PrSDKSequenceAudioSuite);
-                                        if let Some(release_audio) = audio_suite.ReleaseAudioRenderer {
-                                            release_audio(export_rec.exporterPluginID, audio_render_id);
-                                        }
-                                    }
                                     }
                                 }
                             }
                             
+                            // Always release the audio renderer, including when the
+                            // output path could not be obtained.
+                            if audio_render_initialized {
+                                let audio_suite = &*(audio_suite_ptr as *const PrSDKSequenceAudioSuite);
+                                if let Some(release_audio) = audio_suite.ReleaseAudioRenderer {
+                                    release_audio(export_rec.exporterPluginID, audio_render_id);
+                                }
+                            }
+
                             if let Some(release_suite) = basic_suite.ReleaseSuite {
                                 release_suite(kPrSDKExportFileSuite.as_ptr() as *const c_char, kPrSDKExportFileSuiteVersion as i32);
                                 release_suite(kPrSDKPPixSuite.as_ptr() as *const c_char, kPrSDKPPixSuiteVersion as i32);
@@ -714,8 +819,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                         }
                         
                         // 4. Release Renderer
-                        if let Some(release_renderer) = render_suite.ReleaseVideoRenderer {
-                            release_renderer(export_rec.exporterPluginID, video_render_id);
+                        if video_renderer_ready
+                            && let Some(release_renderer) = render_suite.ReleaseVideoRenderer {
+                                release_renderer(export_rec.exporterPluginID, video_render_id);
                         }
                     }
                     

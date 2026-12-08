@@ -21,7 +21,9 @@ pub struct CachedMetadata {
     pub aud_duration: i64,
 }
 
-static METADATA_CACHE: OnceLock<Mutex<HashMap<String, CachedMetadata>>> = OnceLock::new();
+/// (path, mtime_ms, file size, stream index)
+type MetadataKey = (String, u64, u64, i32);
+static METADATA_CACHE: OnceLock<Mutex<HashMap<MetadataKey, CachedMetadata>>> = OnceLock::new();
 
 pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut c_void, param2: *mut c_void) -> prMALError {
     let file_access = param1 as *mut imFileAccessRec8;
@@ -34,10 +36,23 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
 
     let path_str = get_utf16_string(file_access.filepath);
 
+    // Invalidate when the file changes or when the host asks for another stream.
+    let file_meta = std::fs::metadata(&path_str).ok();
+    let mtime_ms = file_meta
+        .as_ref()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let file_size = file_meta.map(|m| m.len()).unwrap_or(0);
+    // imFileInfoRec8 is packed: copy the field instead of taking a reference.
+    let stream_idx = file_info.streamIdx;
+    let cache_key: MetadataKey = (path_str.clone(), mtime_ms, file_size, stream_idx);
+
     let cache = METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
-        && let Some(cached) = guard.get(&path_str) {
-            crate::log_debug!("handle_get_info8: METADATA CACHE HIT for {}", path_str);
+        && let Some(cached) = guard.get(&cache_key) {
+            crate::log_debug!("handle_get_info8: METADATA CACHE HIT for {} stream {}", path_str, stream_idx);
             file_info.hasVideo = 1;
             file_info.vidInfo.imageWidth = cached.width;
             file_info.vidInfo.imageHeight = cached.height;
@@ -79,7 +94,10 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     for i in 0..(*fmt_ctx).nb_streams {
         let stream = *(*fmt_ctx).streams.add(i as usize);
         let codec_par = (*stream).codecpar;
-        if (*codec_par).codec_type == AVMEDIA_TYPE_VIDEO && video_stream_idx == -1 {
+        if (*codec_par).codec_type == AVMEDIA_TYPE_VIDEO
+            && video_stream_idx == -1
+            && ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) == 0
+        {
             video_stream_idx = i as i32;
         } else if (*codec_par).codec_type == AVMEDIA_TYPE_AUDIO && audio_stream_idx == -1 {
             audio_stream_idx = i as i32;
@@ -129,8 +147,12 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         file_info.vidInfo.depth = 32;
     }
 
-    let fps_num = (*video_stream).avg_frame_rate.num as i64;
-    let fps_den = (*video_stream).avg_frame_rate.den as i64;
+    let mut stream_rate = (*video_stream).avg_frame_rate;
+    if stream_rate.num <= 0 || stream_rate.den <= 0 {
+        stream_rate = (*video_stream).r_frame_rate;
+    }
+    let fps_num = stream_rate.num as i64;
+    let fps_den = stream_rate.den as i64;
     if fps_den > 0 && fps_num > 0 {
         file_info.vidInfo.frameRate = (254016000000_i64 * fps_den) / fps_num;
     } else {
@@ -202,7 +224,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         aud_duration: file_info.audDuration,
     };
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(path_str, metadata);
+        guard.insert(cache_key, metadata);
     }
 
     avformat_close_input(&mut fmt_ctx);

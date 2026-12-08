@@ -35,6 +35,8 @@ impl FFmpegEncoder {
         height: i32,
         fps_num: i32,
         fps_den: i32,
+        par_num: i32,
+        par_den: i32,
         bitrate: i64,
         quality: f64,
         audio_enabled: bool,
@@ -101,6 +103,9 @@ impl FFmpegEncoder {
         // muxer does not drift against the audio track.
         (*codec_ctx).time_base = AVRational { num: fps_den, den: fps_num };
         (*codec_ctx).framerate = AVRational { num: fps_num, den: fps_den };
+        if par_num > 0 && par_den > 0 {
+            (*codec_ctx).sample_aspect_ratio = AVRational { num: par_num, den: par_den };
+        }
         
         // Pick the best pixel format supported by this specific encoder.
         // Hardware encoders (av1_amf, av1_nvenc, av1_qsv) require p010le for 10-bit
@@ -112,7 +117,9 @@ impl FFmpegEncoder {
                 &[AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P]
             }
         } else if colorspace == 3 {
-            &[AV_PIX_FMT_RGBA, AV_PIX_FMT_BGRA, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
+            // Keep the alpha plane when the encoder supports it (VP9 via
+            // YUVA420P); otherwise fall back to opaque formats.
+            &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_RGBA, AV_PIX_FMT_BGRA, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
         } else if vcodec_name.contains("amf") || vcodec_name.contains("qsv") || vcodec_name.contains("nvenc") {
             &[AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
         } else {
@@ -225,8 +232,8 @@ impl FFmpegEncoder {
             };
             av_opt_set((*codec_ctx).priv_data, mp_opt.as_ptr(), mp_val.as_ptr(), 0);
 
-            // Look-ahead
-            let la_val = if lookahead { "1" } else { "0" };
+            // Look-ahead: rc-lookahead is a frame count, not a boolean.
+            let la_val = if lookahead { "32" } else { "0" };
             av_opt_set((*codec_ctx).priv_data, CString::new("rc-lookahead").unwrap().as_ptr(), CString::new(la_val).unwrap().as_ptr(), 0);
 
             // Adaptive Quantisation (Spatial AQ)
@@ -314,7 +321,9 @@ impl FFmpegEncoder {
                 (*codec_ctx).rc_max_rate = max_bitrate;
                 (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
             } else {
-                av_opt_set((*codec_ctx).priv_data, CString::new("global_quality").unwrap().as_ptr(), CString::new(gq_str.clone()).unwrap().as_ptr(), 0);
+                // global_quality is an AVCodecContext option, not a private
+                // codec option (qsvenc reads avctx->global_quality).
+                (*codec_ctx).global_quality = gq_str.parse::<i32>().unwrap_or(25);
             }
 
             let preset_str = match preset {
@@ -334,6 +343,10 @@ impl FFmpegEncoder {
             );
         } else {
             // Software (libaom-av1 / libvpx-vp9 / libvpx)
+            // libvpx/libaom validate CRF against qmin/qmax, whose defaults are
+            // 2/31 and reject the UI's 0..63 range.
+            (*codec_ctx).qmin = 0;
+            (*codec_ctx).qmax = 63;
             if bitrate_mode == 0 || bitrate_mode == 2 { // CBR or VBR
                 (*codec_ctx).bit_rate = bitrate;
                 if bitrate_mode == 0 {
@@ -398,34 +411,30 @@ impl FFmpegEncoder {
 
         // Configure profile if it's not default (0 or greater)
         if profile >= 0 {
-            let profile_str = if vcodec_name.contains("av1") {
-                match profile {
-                    0 => Some("main"),
-                    1 => Some("high"),
-                    2 => Some("professional"),
-                    _ => None,
-                }
-            } else if vcodec_name.contains("vp9") {
-                match profile {
-                    0 => Some("0"),
-                    1 => Some("1"),
-                    2 => Some("2"),
-                    3 => Some("3"),
-                    _ => None,
+            // libvpx/libaom/nvenc all read AVCodecContext.profile; there is no
+            // private "profile" AVOption to set.
+            let ten_bit = colorspace == 1 || colorspace == 2;
+            if vcodec_name.contains("vp9") {
+                // VP9 profiles 0/1 are 8-bit only; 2/3 are 10/12-bit. Forcing
+                // a conflicting profile makes libvpx reject the encode, so
+                // leave it unknown and let the encoder derive it from pix_fmt.
+                let high_bitdepth_profile = profile >= 2;
+                if ten_bit == high_bitdepth_profile {
+                    (*codec_ctx).profile = profile;
+                } else {
+                    crate::log_debug!(
+                        "Ignoring VP9 profile {} (10-bit={}); letting libvpx derive it",
+                        profile,
+                        ten_bit
+                    );
                 }
             } else {
-                None
-            };
-            
-            if let Some(p_str) = profile_str {
-                let p_opt = CString::new("profile").unwrap();
-                let p_val = CString::new(p_str).unwrap();
-                av_opt_set((*codec_ctx).priv_data, p_opt.as_ptr(), p_val.as_ptr(), 0);
+                (*codec_ctx).profile = profile;
             }
         }
 
-        // Configure level
-        if level >= 0 && vcodec_name.contains("av1") {
+        // Configure level (libaom does not expose a level option)
+        if level >= 0 && vcodec_name.contains("av1") && !vcodec_name.starts_with("lib") {
             let level_str = match level {
                 0 => Some("5.0"),
                 1 => Some("5.1"),
@@ -440,8 +449,8 @@ impl FFmpegEncoder {
             }
         }
 
-        // Configure tier (av1_amf does not expose a `tier` option)
-        if tier >= 0 && vcodec_name.contains("av1") && !vcodec_name.contains("amf") {
+        // Configure tier (av1_amf and libaom do not expose a `tier` option)
+        if tier >= 0 && vcodec_name.contains("av1") && !vcodec_name.contains("amf") && !vcodec_name.starts_with("lib") {
             let tier_str = match tier {
                 0 => Some("main"),
                 1 => Some("high"),
@@ -617,6 +626,9 @@ impl FFmpegEncoder {
             av_channel_layout_uninit(&mut out_ch_layout);
 
             if err < 0 || swr_ctx.is_null() || swr_init(swr_ctx) < 0 {
+                if !swr_ctx.is_null() {
+                    swr_free(&mut swr_ctx);
+                }
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
                 avcodec_free_context(&mut codec_ctx as *mut _);
                 avformat_free_context(fmt_ctx);
@@ -638,6 +650,7 @@ impl FFmpegEncoder {
 
             if av_frame_get_buffer(audio_frame, 0) < 0 {
                 av_frame_free(&mut audio_frame as *mut _);
+                swr_free(&mut swr_ctx);
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
                 avcodec_free_context(&mut codec_ctx as *mut _);
                 avformat_free_context(fmt_ctx);
@@ -652,6 +665,9 @@ impl FFmpegEncoder {
             && avio_open(&mut (*fmt_ctx).pb, c_output_path.as_ptr(), AVIO_FLAG_WRITE as i32) < 0 {
                 if audio_enabled {
                     av_frame_free(&mut audio_frame as *mut _);
+                    if !swr_ctx.is_null() {
+                        swr_free(&mut swr_ctx);
+                    }
                     avcodec_free_context(&mut audio_codec_ctx as *mut _);
                 }
                 avcodec_free_context(&mut codec_ctx as *mut _);
@@ -687,12 +703,16 @@ impl FFmpegEncoder {
         }
 
         (*stream).time_base = (*codec_ctx).time_base;
+        (*stream).sample_aspect_ratio = (*codec_ctx).sample_aspect_ratio;
         let write_header_res = avformat_write_header(fmt_ctx, &mut muxer_opts);
         av_dict_free(&mut muxer_opts);
 
         if write_header_res < 0 {
             if audio_enabled {
                 av_frame_free(&mut audio_frame as *mut _);
+                if !swr_ctx.is_null() {
+                    swr_free(&mut swr_ctx);
+                }
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
             }
             avcodec_free_context(&mut codec_ctx as *mut _);
@@ -741,6 +761,18 @@ impl FFmpegEncoder {
                 avformat_free_context(fmt_ctx);
             }
             return Err(format!("sws_getContext failed: unsupported conversion {} -> {}", src_fmt, dst_fmt));
+        }
+
+        // swscale defaults to BT.601 coefficients even though we tag the stream
+        // as BT.709 (SDR) or BT.2020 (HDR). Match the conversion to the tags.
+        let color_space = if colorspace == 1 || colorspace == 2 {
+            SWS_CS_BT2020
+        } else {
+            SWS_CS_ITU709
+        };
+        let coeffs = sws_getCoefficients(color_space as i32);
+        if !coeffs.is_null() {
+            sws_setColorspaceDetails(sws_ctx, coeffs, 0, coeffs, 0, 0, 1 << 16, 1 << 16);
         }
 
         let frame = av_frame_alloc();
@@ -792,6 +824,9 @@ impl FFmpegEncoder {
             let mut src_linesize: [i32; 4] = [0; 4];
             
             let height = (*self.codec_ctx).height;
+            if row_bytes <= 0 || height <= 0 {
+                return Err("Invalid video frame geometry".into());
+            }
             if self.colorspace == 1 || self.colorspace == 2 {
                 let width = (*self.codec_ctx).width;
                 let row_bytes = row_bytes.max(0) as usize;
@@ -821,7 +856,9 @@ impl FFmpegEncoder {
                 src_linesize[0] = -stride;
             } else {
                 // Flip vertically for SDR: point to start of last row and use negative stride
-                src_data[0] = bgra_data.as_ptr().add(((height - 1) * row_bytes) as usize);
+                src_data[0] = bgra_data
+                    .as_ptr()
+                    .add((height as usize - 1) * row_bytes as usize);
                 src_linesize[0] = -row_bytes;
             }
 
@@ -851,7 +888,7 @@ impl FFmpegEncoder {
             while avcodec_receive_packet(self.codec_ctx, self.pkt) == 0 {
                 av_packet_rescale_ts(self.pkt, (*self.codec_ctx).time_base, (*self.stream).time_base);
                 (*self.pkt).stream_index = (*self.stream).index;
-                av_interleaved_write_frame(self.fmt_ctx, self.pkt);
+                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
                 av_packet_unref(self.pkt);
             }
         }
@@ -877,7 +914,7 @@ impl FFmpegEncoder {
                     while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
                         av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
                         (*self.pkt).stream_index = (*self.audio_stream).index;
-                        av_interleaved_write_frame(self.fmt_ctx, self.pkt);
+                        if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
                         av_packet_unref(self.pkt);
                     }
 
@@ -1029,7 +1066,7 @@ impl FFmpegEncoder {
             while avcodec_receive_packet(self.codec_ctx, self.pkt) == 0 {
                 av_packet_rescale_ts(self.pkt, (*self.codec_ctx).time_base, (*self.stream).time_base);
                 (*self.pkt).stream_index = (*self.stream).index;
-                av_interleaved_write_frame(self.fmt_ctx, self.pkt);
+                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
                 av_packet_unref(self.pkt);
             }
         }
@@ -1065,7 +1102,7 @@ impl FFmpegEncoder {
                     while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
                         av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
                         (*self.pkt).stream_index = (*self.audio_stream).index;
-                        av_interleaved_write_frame(self.fmt_ctx, self.pkt);
+                        if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
                         av_packet_unref(self.pkt);
                     }
                 }
@@ -1079,12 +1116,14 @@ impl FFmpegEncoder {
             while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
                 av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
                 (*self.pkt).stream_index = (*self.audio_stream).index;
-                av_interleaved_write_frame(self.fmt_ctx, self.pkt);
+                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
                 av_packet_unref(self.pkt);
             }
         }
 
-        av_write_trailer(self.fmt_ctx);
+        if av_write_trailer(self.fmt_ctx) < 0 {
+            return Err("Failed to write trailer".into());
+        }
         Ok(())
     }
 
@@ -1108,6 +1147,12 @@ impl Drop for FFmpegEncoder {
     fn drop(&mut self) {
         unsafe {
             if !self.codec_ctx.is_null() {
+                // avcodec_free_context does not free stats_in (it is owned by
+                // the caller), so release the 2-pass stats buffer we allocated.
+                if !(*self.codec_ctx).stats_in.is_null() {
+                    av_free((*self.codec_ctx).stats_in as *mut c_void);
+                    (*self.codec_ctx).stats_in = ptr::null_mut();
+                }
                 avcodec_free_context(&mut self.codec_ctx);
             }
             if !self.audio_codec_ctx.is_null() {

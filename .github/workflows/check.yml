@@ -1,0 +1,50 @@
+name: Rust Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  clippy:
+    name: Clippy (fallback FFmpeg bindings)
+    # Fork PRs do not receive repository secrets, and the Adobe SDK is not
+    # checked in, so the check cannot run there.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: windows-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v5
+
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+
+    - name: Cache Rust crates
+      uses: Swatinem/rust-cache@v2
+
+    - name: Download Adobe Premiere Pro SDK (Windows)
+      shell: bash
+      env:
+        ADOBE_SDK_URL: ${{ secrets.ADOBE_SDK_URL }}
+      run: |
+        mkdir -p sdk
+        if [ -n "$ADOBE_SDK_URL" ]; then
+          curl -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Windows.zip"
+        else
+          if [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Windows.zip" ]; then
+            echo "ERROR: Adobe Premiere Pro SDK zip not found! Set the ADOBE_SDK_URL secret."
+            exit 1
+          fi
+        fi
+
+    - name: Clippy
+      env:
+        # Type-check against the checked-in FFmpeg 9.1 bindings cache;
+        # the real FFmpeg/vcpkg build runs on release tags.
+        SKIP_FFMPEG_BUILD: "1"
+      run: cargo clippy --all-targets --locked -- -D warnings

@@ -24,8 +24,9 @@ No compilation or external FFmpeg install is required — grab the pre-built plu
    ```
 3. Restart **Adobe Premiere Pro**.
 
-### macOS (Apple Silicon & Intel)
+### macOS
 1. Download **`NukeAV-*-macOS.zip`** from the latest release and unzip it to get **`NukeAV.bundle`**.
+   > The release bundle contains a single architecture (the CI runner's). Build from source if you need the other one (Apple Silicon vs Intel).
 2. Move `NukeAV.bundle` into Adobe's shared MediaCore plugins folder:
    ```text
    /Library/Application Support/Adobe/Common/Plug-ins/7.0/MediaCore/

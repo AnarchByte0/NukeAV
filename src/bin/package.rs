@@ -13,21 +13,71 @@ fn main() {
         args.push("--release");
     }
 
-    let status = Command::new("cargo")
+    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
+    let manifest_path = PathBuf::from(&manifest_dir).join("Cargo.toml");
+
+    let output = Command::new("cargo")
         .args(&args)
+        .arg("--message-format=json-render-diagnostics")
+        .arg("--manifest-path")
+        .arg(&manifest_path)
         .env("SKIP_FFMPEG_UPDATE", "1") // <- Disable double verification check
-        .status()
+        .stderr(std::process::Stdio::inherit())
+        .output()
         .expect("Failed to run cargo build");
 
-    if !status.success() {
+    if !output.status.success() {
         eprintln!("Build failed!");
         std::process::exit(1);
     }
 
-    // 2. Prepare paths
-    let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_else(|_| ".".into());
+    // Ask cargo which cdylib it actually produced instead of guessing the
+    // target directory (CARGO_TARGET_DIR, --target, config target, ...).
+    let mut built_artifact: Option<PathBuf> = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if !line.contains("\"reason\":\"compiler-artifact\"") || !line.contains("\"cdylib\"") {
+            continue;
+        }
+        let Some(start) = line.find("\"filenames\":[") else { continue };
+        let rest = &line[start + "\"filenames\":[".len()..];
+        let Some(end) = rest.find(']') else { continue };
+        for item in rest[..end].split(',') {
+            let name = item.trim().trim_matches('"').replace("\\\\", "\\");
+            if name.ends_with(".dll") || name.ends_with(".dylib") {
+                built_artifact = Some(PathBuf::from(name));
+            }
+        }
+    }
+
+    // 2. Prepare paths (honor CARGO_TARGET_DIR and any target configured in
+    // Cargo config, not just the CARGO_BUILD_TARGET env var).
     let profile_dir = if is_debug { "debug" } else { "release" };
-    let target_dir = PathBuf::from(&manifest_dir).join("target").join(profile_dir);
+    let target_root = std::env::var("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(&manifest_dir).join("target"));
+    let artifact_name = if cfg!(target_os = "macos") {
+        "libNukeAV.dylib"
+    } else {
+        "NukeAV.dll"
+    };
+
+    let mut artifact_dirs = vec![target_root.join(profile_dir)];
+    if let Ok(entries) = fs::read_dir(&target_root) {
+        for entry in entries.flatten() {
+            let candidate = entry.path().join(profile_dir);
+            if candidate.join(artifact_name).exists() {
+                artifact_dirs.push(candidate);
+            }
+        }
+    }
+    let source_lib = built_artifact.unwrap_or_else(|| {
+        artifact_dirs
+            .into_iter()
+            .map(|dir| dir.join(artifact_name))
+            .filter(|path| path.exists())
+            .max_by_key(|path| fs::metadata(path).and_then(|m| m.modified()).ok())
+            .unwrap_or_else(|| target_root.join(profile_dir).join(artifact_name))
+    });
     let output_dir = PathBuf::from(&manifest_dir).join("output");
 
     if !output_dir.exists()
@@ -37,7 +87,6 @@ fn main() {
         }
 
     if cfg!(target_os = "macos") {
-        let source_dylib = target_dir.join("libNukeAV.dylib");
         let bundle_dir = output_dir.join("NukeAV.bundle");
         let contents_dir = bundle_dir.join("Contents");
         let macos_dir = contents_dir.join("MacOS");
@@ -49,7 +98,7 @@ fn main() {
 
         let dest_bin = macos_dir.join("NukeAV");
         println!("Packaging NukeAV.bundle to {}...", output_dir.display());
-        if let Err(e) = fs::copy(&source_dylib, &dest_bin) {
+        if let Err(e) = fs::copy(&source_lib, &dest_bin) {
             eprintln!("Failed to package plugin binary: {}", e);
             std::process::exit(1);
         }
@@ -88,12 +137,11 @@ fn main() {
         println!("Success! Your plugin is ready at: {}", bundle_dir.display());
         println!("To use it, copy this bundle to your Premiere Pro plugins folder!");
     } else {
-        let source_dll = target_dir.join("NukeAV.dll");
         let dest_prm = output_dir.join("NukeAV.prm");
 
         // 3. Copy the compiled DLL as a .prm file
         println!("Packaging NukeAV.prm to {}...", output_dir.display());
-        match fs::copy(&source_dll, &dest_prm) {
+        match fs::copy(&source_lib, &dest_prm) {
             Ok(_) => {
                 println!("Success! Your plugin is ready at: {}", dest_prm.display());
                 println!("To use it, copy this file to your Premiere Pro plugins folder!");

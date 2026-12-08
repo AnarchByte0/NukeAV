@@ -1,9 +1,12 @@
 use std::ffi::c_void;
+use std::mem::ManuallyDrop;
 use std::os::raw::c_int;
 use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 
 use crate::*;
-use crate::importer::types::{ImporterData, WorkerCommand};
+use crate::importer::types::{ImporterData, ImporterShared, WorkerCommand};
 
 /// Convert a Premiere PrTime tick value to a frame number.
 ///
@@ -24,8 +27,10 @@ fn pr_time_to_frame(frame_time: i64, fps_num: i64, fps_den: i64) -> i32 {
 // -----------------------------------------------------------------------------
 
 pub struct AsyncImporterData {
-    /// Raw address of the ImporterData (file private data).
-    pub importer_data_ptr: usize,
+    /// Shared importer state. Owning an Arc keeps decoding alive even after
+    /// the host closes the synchronous file instance (the SDK requires async
+    /// private data not to link to the standard importer).
+    pub shared: Arc<ImporterShared>,
     /// piSuites pointer (stored as usize so we can send across threads if needed).
     pub pi_suites: usize,
     /// Video width, height, fps captured at open time.
@@ -34,10 +39,13 @@ pub struct AsyncImporterData {
     /// FPS as rational (numerator, denominator) for precise integer arithmetic
     pub fps_num: i64,
     pub fps_den: i64,
+    /// Number of async calls currently executing.
+    in_flight: AtomicUsize,
+    wait_lock: Mutex<()>,
+    wait_cv: Condvar,
+    /// Set by aiClose; new calls are rejected once it is set.
+    closing: AtomicBool,
 }
-
-unsafe impl Send for AsyncImporterData {}
-unsafe impl Sync for AsyncImporterData {}
 
 // -----------------------------------------------------------------------------
 // imCreateAsyncImporter
@@ -62,17 +70,21 @@ pub unsafe fn handle_create_async_importer(
 
     crate::log_debug!("handle_create_async_importer called, file_ref: {:?}", file_ref);
 
-    let importer_data = &*(file_ref as *mut ImporterData);
+    let importer_data = &*(file_ref as *const ImporterData);
+    let shared = Arc::clone(&importer_data.shared);
 
     let (vid_width, vid_height, fps_num, fps_den) = {
-        let ffmpeg = importer_data.ffmpeg.lock().unwrap();
+        let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         let codec_ctx = ffmpeg.codec_ctx;
         let stream = *(*ffmpeg.format_ctx)
             .streams
-            .add(importer_data.video_stream_idx as usize);
+            .add(shared.video_stream_idx as usize);
         let w = if !codec_ctx.is_null() { (*codec_ctx).width  } else { 1920 };
         let h = if !codec_ctx.is_null() { (*codec_ctx).height } else { 1080 };
-        let rate = (*stream).avg_frame_rate;
+        let mut rate = (*stream).avg_frame_rate;
+        if rate.num <= 0 || rate.den <= 0 {
+            rate = (*stream).r_frame_rate;
+        }
         if rate.den > 0 && rate.num > 0 {
             (w, h, rate.num as i64, rate.den as i64)
         } else {
@@ -86,15 +98,19 @@ pub unsafe fn handle_create_async_importer(
         0
     };
 
-    let async_data = Box::new(AsyncImporterData {
-        importer_data_ptr: file_ref as usize,
+    let async_data = Arc::new(AsyncImporterData {
+        shared,
         pi_suites,
         vid_width,
         vid_height,
         fps_num,
         fps_den,
+        in_flight: AtomicUsize::new(0),
+        wait_lock: Mutex::new(()),
+        wait_cv: Condvar::new(),
+        closing: AtomicBool::new(false),
     });
-    let async_data_raw = Box::into_raw(async_data);
+    let async_data_raw = Arc::into_raw(async_data);
 
     // Ownership is transferred to Premiere via outAsyncPrivateData.
     // Do NOT store in ImporterData to avoid double-free/leak ambiguity.
@@ -113,7 +129,7 @@ pub unsafe fn handle_create_async_importer(
 pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_void) -> prMALError {
     // Never let a Rust panic unwind across the FFI boundary into Premiere.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        async_importer_entry_inner(selector, param)
+        async_importer_entry_impl(selector, param)
     }));
     match result {
         Ok(res) => res,
@@ -124,31 +140,156 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
     }
 }
 
-unsafe fn async_importer_entry_inner(selector: c_int, param: *mut c_void) -> prMALError {
-    crate::log_debug!("async_importer_entry called: selector = {}, param = {:?}", selector, param);
+/// Clone the Arc stored in outAsyncPrivateData without consuming the owner's
+/// reference.
+unsafe fn async_data_from_raw(ptr: *mut c_void) -> Arc<AsyncImporterData> {
+    let base = ManuallyDrop::new(Arc::from_raw(ptr as *const AsyncImporterData));
+    Arc::clone(&base)
+}
+
+/// The entry point receives `inPrivateData` directly for aiFlush/aiClose, but
+/// a record for the other selectors (see PrSDKAsyncImporter.h):
+/// aiInitiateAsyncRead/aiCancelAsyncRead -> aiAsyncRequest*, aiGetFrame ->
+/// imGetSourceVideoRec*.
+unsafe fn private_data_from_param(selector: c_int, param: *mut c_void) -> *mut c_void {
+    if selector == aiInitiateAsyncRead as c_int || selector == aiCancelAsyncRead as c_int {
+        let request = param as *mut aiAsyncRequest;
+        if request.is_null() {
+            ptr::null_mut()
+        } else {
+            (*request).inPrivateData
+        }
+    } else if selector == aiGetFrame as c_int {
+        let src_video = param as *mut imSourceVideoRec;
+        if src_video.is_null() {
+            ptr::null_mut()
+        } else {
+            (*src_video).inPrivateData
+        }
+    } else {
+        param
+    }
+}
+
+fn wait_for_in_flight(data: &AsyncImporterData) {
+    let mut lock = data.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+    while data.in_flight.load(Ordering::Acquire) > 0 {
+        lock = data.wait_cv.wait(lock).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Keeps AsyncImporterData alive and counted for the duration of one call.
+struct AsyncCallGuard(Arc<AsyncImporterData>);
+
+impl AsyncCallGuard {
+    fn begin(data: &Arc<AsyncImporterData>) -> Option<Self> {
+        let lock = data.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if data.closing.load(Ordering::Acquire) {
+            return None;
+        }
+        data.in_flight.fetch_add(1, Ordering::AcqRel);
+        drop(lock);
+        Some(Self(Arc::clone(data)))
+    }
+}
+
+impl Drop for AsyncCallGuard {
+    fn drop(&mut self) {
+        let data = &*self.0;
+        let _lock = data.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if data.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+            data.wait_cv.notify_all();
+        }
+    }
+}
+
+unsafe fn async_importer_entry_impl(selector: c_int, param: *mut c_void) -> prMALError {
+    // Only these selectors carry data we understand. Anything else must not
+    // touch param: several unsupported selectors also pass records, not
+    // inPrivateData (see PrSDKAsyncImporter.h).
+    if ![
+        aiInitiateAsyncRead as c_int,
+        aiCancelAsyncRead as c_int,
+        aiFlush as c_int,
+        aiGetFrame as c_int,
+        aiClose as c_int,
+    ]
+    .contains(&selector)
+    {
+        return aiUnsupported as prMALError;
+    }
+
+    if param.is_null() {
+        return aiUnknownError as prMALError;
+    }
+    let private_data = private_data_from_param(selector, param);
+    if private_data.is_null() {
+        return aiUnknownError as prMALError;
+    }
+
+    if selector == aiClose as c_int {
+        let data = async_data_from_raw(private_data);
+        {
+            let mut lock = data.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+            data.closing.store(true, Ordering::Release);
+            while data.in_flight.load(Ordering::Acquire) > 0 {
+                lock = data.wait_cv.wait(lock).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        // Consume the owner's reference exactly once. In-flight calls hold
+        // their own Arc clones, so the allocation outlives them.
+        drop(Arc::from_raw(private_data as *const AsyncImporterData));
+        return aiNoError as prMALError;
+    }
+
+    let data = async_data_from_raw(private_data);
+
+    if selector == aiFlush as c_int {
+        // The SDK requires aiFlush to block until executing requests finish.
+        wait_for_in_flight(&data);
+        return aiNoError as prMALError;
+    }
+
+    let _guard = match AsyncCallGuard::begin(&data) {
+        Some(guard) => guard,
+        None => {
+            // The importer is closing. Do not claim success for a request we
+            // did not perform (the host would use an unwritten outFrame).
+            return if selector == aiGetFrame as c_int {
+                aiFrameNotFound as prMALError
+            } else {
+                aiUnknownError as prMALError
+            };
+        }
+    };
+
+    async_importer_entry_inner(selector, param, &data)
+}
+
+unsafe fn async_importer_entry_inner(
+    selector: c_int,
+    param: *mut c_void,
+    async_data: &AsyncImporterData,
+) -> prMALError {
+    crate::log_debug!("async_importer_entry called: selector = {}", selector);
 
     // aiInitiateAsyncRead — queue the request and return immediately.
     if selector == aiInitiateAsyncRead as c_int {
         let request = param as *mut aiAsyncRequest;
         if !request.is_null() {
-            let async_data_raw = (*request).inPrivateData as *mut AsyncImporterData;
-            if !async_data_raw.is_null() {
-                let async_data = &*async_data_raw;
-                if async_data.importer_data_ptr != 0 {
-                    let importer_data = &*(async_data.importer_data_ptr as *const ImporterData);
-                    
-                    let frame_time = (*request).inSourceRec.inFrameTime;
-                    let frame_number = pr_time_to_frame(frame_time, async_data.fps_num, async_data.fps_den);
-                    
-                    let (lock, _cvar) = &*importer_data.cache;
-                    let mut state = lock.lock().unwrap();
-                    if !state.frame_cache.iter().any(|f| f.frame_number == frame_number) 
-                        && !state.decoding_in_progress.contains(&frame_number) 
-                    {
-                        state.decoding_in_progress.insert(frame_number);
-                        let _ = importer_data.worker_tx.send(WorkerCommand::DecodeVideoFrame(frame_number));
-                    }
-                }
+            let frame_time = (*request).inSourceRec.inFrameTime;
+            let frame_number = pr_time_to_frame(frame_time, async_data.fps_num, async_data.fps_den);
+
+            let (lock, _cvar) = &*async_data.shared.cache;
+            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !state.frame_cache.iter().any(|f| f.frame_number == frame_number)
+                && !state.decoding_in_progress.contains(&frame_number)
+            {
+                state.decoding_in_progress.insert(frame_number);
+                let _ = async_data
+                    .shared
+                    .worker_tx
+                    .send(WorkerCommand::DecodeVideoFrame(frame_number));
             }
         }
         return aiNoError as prMALError;
@@ -159,26 +300,11 @@ unsafe fn async_importer_entry_inner(selector: c_int, param: *mut c_void) -> prM
         return aiNoError as prMALError;
     }
 
-    // aiFlush — cancel all pending reads (none in our synchronous model).
-    if selector == aiFlush as c_int {
-        return aiNoError as prMALError;
-    }
-
     // aiGetFrame — actually decode and deliver the frame.
     if selector == aiGetFrame as c_int {
-        let res = handle_ai_get_frame(param);
+        let res = handle_ai_get_frame(param, async_data);
         crate::log_debug!("async_importer_entry: aiGetFrame returned {}", res);
         return res;
-    }
-
-    // aiClose — free AsyncImporterData.
-    // Ownership is solely in outAsyncPrivateData; just drop it.
-    if selector == aiClose as c_int {
-        let async_data_ptr = param as *mut AsyncImporterData;
-        if !async_data_ptr.is_null() {
-            drop(Box::from_raw(async_data_ptr));
-        }
-        return aiNoError as prMALError;
     }
 
     aiUnsupported as prMALError
@@ -188,32 +314,18 @@ unsafe fn async_importer_entry_inner(selector: c_int, param: *mut c_void) -> prM
 // Core frame delivery
 // -----------------------------------------------------------------------------
 
-unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
+unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData) -> prMALError {
     let src_video = param as *mut imSourceVideoRec;
     if src_video.is_null() {
         crate::log_debug!("handle_ai_get_frame: src_video is null");
         return aiUnknownError as prMALError;
     }
 
-    let private_data = (*src_video).inPrivateData;
-    if private_data.is_null() {
-        crate::log_debug!("handle_ai_get_frame: inPrivateData is null");
-        return aiFrameNotFound as prMALError;
-    }
-
-    // In aiGetFrame, the inPrivateData pointer is our outAsyncPrivateData (AsyncImporterData*).
-    let async_data = &*(private_data as *mut AsyncImporterData);
-
-    if async_data.importer_data_ptr == 0 {
-        crate::log_debug!("handle_ai_get_frame: importer_data_ptr is 0!");
-        return aiFrameNotFound as prMALError;
-    }
-    let importer_data = &*(async_data.importer_data_ptr as *const ImporterData);
-
     crate::log_debug!(
-        "handle_ai_get_frame: async_data={:?}, importer_data={:?}",
-        private_data,
-        async_data.importer_data_ptr as *mut ImporterData
+        "handle_ai_get_frame: shared={:p}, fps={}/{}",
+        Arc::as_ptr(&async_data.shared),
+        async_data.fps_num,
+        async_data.fps_den
     );
 
     // -- Determine what Premiere wants ----------------------------------------
@@ -371,7 +483,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
 
-        let result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst);
+        let result = do_decode(&async_data.shared, frame_number, width, height, rowbytes, chosen_fmt, dst);
         release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
@@ -426,7 +538,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
     }
 
     // -- Decode directly into the PPix pixel buffer ---------------------------
-    let decode_result = do_decode(importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
+    let decode_result = do_decode(&async_data.shared, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
 
     if decode_result != malNoError as prMALError {
         if let Some(dispose) = ppix_suite.Dispose {
@@ -458,7 +570,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void) -> prMALError {
 // -----------------------------------------------------------------------------
 
 unsafe fn do_decode(
-    importer_data: &ImporterData,
+    shared: &ImporterShared,
     frame_number: i32,
     width: i32,
     height: i32,
@@ -473,10 +585,10 @@ unsafe fn do_decode(
     fake_rec.rowbytes   = rowbytes;
     fake_rec.pixformat  = pix_fmt;
     fake_rec.pix        = dst;
-    fake_rec.privatedata = importer_data as *const ImporterData as *mut c_void;
+    fake_rec.privatedata = shared as *const ImporterShared as *mut c_void;
 
-    crate::importer::image::handle_import_image(
-        importer_data as *const ImporterData as *mut c_void,
+    crate::importer::image::import_image_shared(
+        shared,
         &mut fake_rec as *mut _ as *mut c_void,
     )
 }
@@ -487,16 +599,20 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
     if importer_data.is_null() || src_video.is_null() || std_parms.is_null() {
         return malUnknownError as prMALError;
     }
-    
+    let shared = &*(*importer_data).shared;
+
     let frame_time = (*src_video).inFrameTime;
     let num_formats = (*src_video).inNumFrameFormats;
     let formats_ptr = (*src_video).inFrameFormats;
     
     // FPS as rational to avoid float precision issues
     let (fps_num, fps_den) = {
-        let ffmpeg = (*importer_data).ffmpeg.lock().unwrap();
-        let stream = *(*ffmpeg.format_ctx).streams.add((*importer_data).video_stream_idx as usize);
-        let rate = (*stream).avg_frame_rate;
+        let ffmpeg = shared.ffmpeg.lock().unwrap();
+        let stream = *(*ffmpeg.format_ctx).streams.add(shared.video_stream_idx as usize);
+        let mut rate = (*stream).avg_frame_rate;
+        if rate.num <= 0 || rate.den <= 0 {
+            rate = (*stream).r_frame_rate;
+        }
         if rate.den > 0 && rate.num > 0 {
             (rate.num as i64, rate.den as i64)
         } else {
@@ -511,7 +627,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
     let mut chosen_width = 1920;
     let mut chosen_height = 1080;
     {
-        let ffmpeg = (*importer_data).ffmpeg.lock().unwrap();
+        let ffmpeg = shared.ffmpeg.lock().unwrap();
         if !ffmpeg.codec_ctx.is_null() {
             chosen_width = (*ffmpeg.codec_ctx).width;
             chosen_height = (*ffmpeg.codec_ctx).height;
@@ -637,7 +753,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
         
-        let result = do_decode(&*importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst);
+        let result = do_decode(shared, frame_number, width, height, rowbytes, chosen_fmt, dst);
         release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
@@ -689,7 +805,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
         return malUnknownError as prMALError;
     }
     
-    let decode_result = do_decode(&*importer_data, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
+    let decode_result = do_decode(shared, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
     
     if decode_result != malNoError as prMALError {
         if let Some(dispose) = ppix_suite.Dispose {

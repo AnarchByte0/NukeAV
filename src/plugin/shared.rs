@@ -38,21 +38,9 @@ pub fn f32_to_bgra64(src: &[f32], dst: &mut [u16]) {
     }
 }
 
-/// Convert BGRA64 buffer to u16 buffer (shifted by 1 bit for 15-bit Adobe format)
+/// Convert a BGRA64 buffer to Adobe's 16-bit-per-component BGRA buffer.
 #[inline]
-pub fn bgra64_to_u16_shift(src: &[u16], dst: &mut [u16]) {
+pub fn bgra64_to_u16(src: &[u16], dst: &mut [u16]) {
     let len = src.len().min(dst.len());
-    
-    let mut i = 0;
-    while i + 3 < len {
-        dst[i] = src[i] >> 1;
-        dst[i + 1] = src[i + 1] >> 1;
-        dst[i + 2] = src[i + 2] >> 1;
-        dst[i + 3] = src[i + 3] >> 1;
-        i += 4;
-    }
-    while i < len {
-        dst[i] = src[i] >> 1;
-        i += 1;
-    }
+    dst[..len].copy_from_slice(&src[..len]);
 }

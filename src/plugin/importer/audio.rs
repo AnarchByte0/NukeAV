@@ -13,6 +13,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         return malUnknownError as prMALError;
     }
     let importer_data = &*(file_ref as *const ImporterData);
+    let shared = &*importer_data.shared;
 
     let import_audio = param2 as *mut imImportAudioRec7;
     if import_audio.is_null() {
@@ -20,28 +21,41 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     }
     let import_audio = &mut *import_audio;
 
-    let ffmpeg = importer_data.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
+    let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
     if ffmpeg.audio_codec_ctx.is_null() {
         return malUnknownError as prMALError;
     }
 
-    let position = import_audio.position;
+    let requested_position = import_audio.position;
     let size = import_audio.size;
     let buffer = import_audio.buffer;
 
-    let mut audio = importer_data.audio.lock().unwrap_or_else(|e| e.into_inner());
+    let mut audio = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
+
+    // A negative position means the request is sequential: continue from the
+    // last served sample instead of seeking to a negative timestamp.
+    let position = if requested_position < 0 {
+        audio.start_sample
+    } else {
+        requested_position
+    };
 
     let num_channels = (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize;
     if num_channels == 0 || audio.buffer.is_empty() || buffer.is_null() {
         return malUnknownError as prMALError;
     }
+    // The host sized `buffer` from the channel count we reported in
+    // imGetInfo8; never write past it if the decoder disagrees.
+    let host_channels = (shared.audio_channels.max(0) as usize)
+        .min(num_channels)
+        .min(audio.buffer.len());
 
     // Check if we need to seek
     let in_buffer_range = position >= audio.start_sample
         && position < audio.start_sample + audio.buffer[0].len() as i64;
 
     if !in_buffer_range {
-        let audio_stream = *(*ffmpeg.audio_format_ctx).streams.add(importer_data.audio_stream_idx as usize);
+        let audio_stream = *(*ffmpeg.audio_format_ctx).streams.add(shared.audio_stream_idx as usize);
         let time_base = (*audio_stream).time_base;
         let sample_rate = (*ffmpeg.audio_codec_ctx).sample_rate as i64;
 
@@ -55,7 +69,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
         av_seek_frame(
             ffmpeg.audio_format_ctx,
-            importer_data.audio_stream_idx,
+            shared.audio_stream_idx,
             target_pts,
             (AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) as i32,
         );
@@ -77,7 +91,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     }
 
     let sample_rate = (*ffmpeg.audio_codec_ctx).sample_rate as i64;
-    let audio_stream = *(*ffmpeg.audio_format_ctx).streams.add(importer_data.audio_stream_idx as usize);
+    let audio_stream = *(*ffmpeg.audio_format_ctx).streams.add(shared.audio_stream_idx as usize);
     let time_base = (*audio_stream).time_base;
 
     // Fill until the buffer covers position..position+size — not just size
@@ -89,7 +103,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
             break;
         }
 
-        if (*ffmpeg.audio_packet).stream_index == importer_data.audio_stream_idx
+        if (*ffmpeg.audio_packet).stream_index == shared.audio_stream_idx
             && avcodec_send_packet(ffmpeg.audio_codec_ctx, ffmpeg.audio_packet) == 0 {
                 while avcodec_receive_frame(ffmpeg.audio_codec_ctx, ffmpeg.audio_frame) == 0 {
                     let frame = ffmpeg.audio_frame;
@@ -145,12 +159,18 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                                 audio.buffer[ch].extend_from_slice(&resampled_channels[ch][..converted as usize]);
                             }
                         }
-                    } else {
+                    } else if (*frame).format == AV_SAMPLE_FMT_FLTP {
                         for ch in 0..num_channels {
                             let data_ptr = (*frame).data[ch] as *const f32;
                             let slice = core::slice::from_raw_parts(data_ptr, nb_samples as usize);
                             audio.buffer[ch].extend_from_slice(slice);
                         }
+                    } else {
+                        crate::log_debug!(
+                            "[audio] no resampler for frame format {}; cannot import audio",
+                            (*frame).format
+                        );
+                        return malUnknownError as prMALError;
                     }
                 }
             }
@@ -176,7 +196,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
     let copy_size = std::cmp::min(size as usize, audio.buffer[0].len());
 
-    for ch in 0..num_channels {
+    for ch in 0..host_channels {
         let dest = *buffer.add(ch);
         if copy_size > 0 {
             let src = &audio.buffer[ch][..copy_size];
@@ -209,10 +229,11 @@ pub unsafe fn handle_get_peak_audio(file_ref: *mut c_void, param: *mut c_void) -
     let peak_rec = &mut *peak_rec;
 
     let num_samples = peak_rec.inNumSampleFrames as usize;
-    let importer_data = &*(file_ref as *mut ImporterData);
-    
+    let importer_data = &*(file_ref as *const ImporterData);
+    let shared = &*importer_data.shared;
+
     let num_channels = {
-        let ffmpeg = importer_data.ffmpeg.lock().unwrap();
+        let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         if !ffmpeg.audio_codec_ctx.is_null() {
             (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize
         } else {

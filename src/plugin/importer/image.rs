@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr;
 use crate::*;
 use crate::ffmpeg_ffi::*;
-use crate::importer::types::{ImporterData, CachedFrame, WorkerCommand, CacheState, FFmpegContext, SwsParams, CachedSws};
+use crate::importer::types::{ImporterData, ImporterShared, CachedFrame, WorkerCommand, CacheState, FFmpegContext, SwsParams, CachedSws};
 use std::sync::{Arc, Mutex, Condvar};
 use std::time::Duration;
 
@@ -58,7 +58,12 @@ pub fn worker_thread_loop(
                 unsafe {
                     let stream = *(*ffmpeg.format_ctx).streams.add(video_stream_idx as usize);
                     let time_base = (*stream).time_base;
-                    let avg_frame_rate = (*stream).avg_frame_rate;
+                    let mut avg_frame_rate = (*stream).avg_frame_rate;
+                    if avg_frame_rate.num <= 0 || avg_frame_rate.den <= 0 {
+                        // Some streams only expose r_frame_rate; without a
+                        // valid rate pts_to_frame would always return 0.
+                        avg_frame_rate = (*stream).r_frame_rate;
+                    }
                     let start_time = (*stream).start_time;
 
                     let fps = if avg_frame_rate.num > 0 && avg_frame_rate.den > 0 {
@@ -76,16 +81,24 @@ pub fn worker_thread_loop(
                     // Only seek if going backwards or jumping forward by more than SEEK_THRESHOLD_FRAMES
                     let needs_seek = requested_frame < last_decoded_frame || requested_frame > last_decoded_frame + SEEK_THRESHOLD_FRAMES;
                     if needs_seek {
-                        av_seek_frame(
+                        // Decode from the preceding keyframe: seeking with
+                        // AVSEEK_FLAG_ANY can land on a non-keyframe and
+                        // produce corrupt frames with missing references.
+                        let seek_res = av_seek_frame(
                             ffmpeg.format_ctx,
                             video_stream_idx,
                             target_pts,
-                            (AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) as i32,
+                            AVSEEK_FLAG_BACKWARD as i32,
                         );
+                        if seek_res < 0 {
+                            crate::log_debug!("worker: seek to frame {} failed: {}", requested_frame, seek_res);
+                            break;
+                        }
                         avcodec_flush_buffers(ffmpeg.codec_ctx);
                     }
 
                     let mut decode_attempts = 0;
+                    let mut overshoot_seeks = 0;
                     loop {
                         let receive_res = avcodec_receive_frame(ffmpeg.codec_ctx, ffmpeg.frame);
                         if receive_res == 0 {
@@ -151,7 +164,10 @@ pub fn worker_thread_loop(
                                 continue;
                             }
                             if decoded_frame > requested_frame {
-                                // missed frame: cache both the future frame and satisfy the current request using it
+                                // Overshot (VFR, dropped frame or rounding):
+                                // cache the frame under its real number and
+                                // retry once from the preceding keyframe.
+                                // Never serve it as `requested_frame`.
                                 let cloned = av_frame_clone(target_frame);
                                 if cloned.is_null() {
                                     crate::log_debug!("handle_import_image: av_frame_clone failed for decoded_frame={}", decoded_frame);
@@ -167,21 +183,24 @@ pub fn worker_thread_loop(
                                         frame: cloned,
                                     });
                                 }
-                                let cloned_req = av_frame_clone(target_frame);
-                                if cloned_req.is_null() {
-                                    crate::log_debug!("handle_import_image: av_frame_clone failed for requested_frame={}", requested_frame);
-                                } else {
-                                    let mut cache_guard = cache.0.lock().unwrap();
-                                    cache_guard.frame_cache.push_back(CachedFrame {
-                                        frame_number: requested_frame,
-                                        frame: cloned_req,
-                                    });
-                                }
-                                last_decoded_frame = requested_frame;
                                 if !sw_frame.is_null() {
                                     av_frame_free(&mut sw_frame);
                                 }
-                                break;
+                                if overshoot_seeks >= 1 {
+                                    break;
+                                }
+                                overshoot_seeks += 1;
+                                last_decoded_frame = requested_frame;
+                                if av_seek_frame(
+                                    ffmpeg.format_ctx,
+                                    video_stream_idx,
+                                    target_pts,
+                                    AVSEEK_FLAG_BACKWARD as i32,
+                                ) < 0 {
+                                    break;
+                                }
+                                avcodec_flush_buffers(ffmpeg.codec_ctx);
+                                continue;
                             }
                         // EAGAIN is platform-dependent (Linux/Windows 11, macOS 35):
                         // always derive it from libc instead of hardcoding a value.
@@ -231,7 +250,12 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
         return malUnknownError as prMALError;
     }
     let importer_data = &*(file_ref as *const ImporterData);
+    import_image_shared(&importer_data.shared, param2)
+}
 
+/// Shared implementation used by the synchronous selector and the async
+/// importer (which has no ImporterData of its own).
+pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) -> prMALError {
     let import_image = param2 as *mut imImportImageRec;
     if import_image.is_null() {
         return malUnknownError as prMALError;
@@ -252,7 +276,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
     // Lock cache to look up or request decoding
     let mut target_frame: *mut AVFrame = ptr::null_mut();
     {
-        let (lock, cvar) = &*importer_data.cache;
+        let (lock, cvar) = &*shared.cache;
         let mut state = lock.lock().unwrap();
         
         for entry in &state.frame_cache {
@@ -268,7 +292,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
         if target_frame.is_null() {
             if !state.decoding_in_progress.contains(&requested_frame) {
                 state.decoding_in_progress.insert(requested_frame);
-                let _ = importer_data.worker_tx.send(WorkerCommand::DecodeVideoFrame(requested_frame));
+                let _ = shared.worker_tx.send(WorkerCommand::DecodeVideoFrame(requested_frame));
             }
 
             while state.decoding_in_progress.contains(&requested_frame) && !state.frame_cache.iter().any(|f| f.frame_number == requested_frame) {
@@ -319,7 +343,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
             dst_h: import_image.dstHeight,
             dst_fmt,
         };
-        let mut sws_guard = importer_data.sws_cache.lock().unwrap_or_else(|e| e.into_inner());
+        let mut sws_guard = shared.sws_cache.lock().unwrap_or_else(|e| e.into_inner());
         let needs_recreate = match sws_guard.as_ref() {
             Some(cached) => cached.params != params || cached.ctx.is_null(),
             None => true,
@@ -366,10 +390,15 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
         let height = import_image.dstHeight;
         let num_pixels = (width * height) as usize;
         let row_values = (width * 4) as usize;
-        let mut temp_buf = importer_data.temp_bgra64_buffer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut temp_buf = shared.temp_bgra64_buffer.lock().unwrap_or_else(|e| e.into_inner());
         // Pre-allocate with capacity for max expected resolution (8K = 7680x4320 = 33M pixels)
         // Cap at 8K to avoid excessive memory: 7680*4320*4 = 132M elements * 2 bytes = 264MB
         const MAX_PIXELS: usize = 7680 * 4320;
+        if num_pixels > MAX_PIXELS {
+            crate::log_debug!("handle_import_image: {}x{} exceeds the 8K HDR buffer cap", width, height);
+            av_frame_free(&mut target_frame);
+            return malUnknownError as prMALError;
+        }
         let capacity = temp_buf.capacity();
         let needed = (num_pixels * 4).min(MAX_PIXELS * 4);
         if capacity < needed {
@@ -399,7 +428,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
                 } else {
                     let elems = (rowbytes / std::mem::size_of::<u16>()).min(row_values);
                     let dest_slice = core::slice::from_raw_parts_mut(dst_row as *mut u16, elems);
-                    crate::plugin::shared::bgra64_to_u16_shift(&src[..elems], dest_slice);
+                    crate::plugin::shared::bgra64_to_u16(&src[..elems], dest_slice);
                 }
             }
             return_error = malNoError as prMALError;

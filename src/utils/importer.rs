@@ -73,13 +73,20 @@ pub fn get_adobe_pref_str(key: &str) -> Option<String> {
                         && let Ok(content) = std::fs::read_to_string(&prefs_file) {
                             let start_tag = format!("<{}>", key);
                             let end_tag = format!("</{}>", key);
-                            if let Some(start_idx) = content.find(&start_tag)
-                                && let Some(end_idx) = content.find(&end_tag) {
-                                    let val_start = start_idx + start_tag.len();
-                                    if end_idx > val_start {
-                                        return Some(content[val_start..end_idx].to_string());
-                                    }
-                                }
+                            // Prefs files can contain the same key more than
+                            // once; the last complete pair is the active one.
+                            let mut result = None;
+                            let mut search_from = 0;
+                            while let Some(rel_start) = content[search_from..].find(&start_tag) {
+                                let val_start = search_from + rel_start + start_tag.len();
+                                let Some(rel_end) = content[val_start..].find(&end_tag) else { break };
+                                let val_end = val_start + rel_end;
+                                result = Some(content[val_start..val_end].to_string());
+                                search_from = val_end + end_tag.len();
+                            }
+                            if result.is_some() {
+                                return result;
+                            }
                         }
                 }
             }
@@ -173,11 +180,21 @@ pub fn should_avoid_audio_conform() -> bool {
     }
     
     if let Ok(content) = std::fs::read_to_string(&path) {
-        if content.contains("enable_audio_cache=true") {
-            return false; // Force enable audio cache (do NOT avoid conforming)
-        }
-        if content.contains("enable_audio_cache=false") {
-            return true; // Force disable audio cache (avoid conforming)
+        for line in content.lines() {
+            let line = line.trim();
+            // Ignore comments: a commented-out setting must not take effect.
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some((key, value)) = line.split_once('=')
+                && key.trim() == "enable_audio_cache"
+            {
+                match value.trim() {
+                    "true" => return false,  // Force enable audio cache (do NOT avoid conforming)
+                    "false" => return true,  // Force disable audio cache (avoid conforming)
+                    _ => {}
+                }
+            }
         }
     }
     

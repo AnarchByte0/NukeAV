@@ -1,4 +1,4 @@
-﻿use std::ffi::c_void;
+use std::ffi::c_void;
 use crate::*;
 
 pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, param1: *mut c_void) -> prMALError {
@@ -61,17 +61,17 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             
                             // Frame rate
                             builder.add_time_dropdown(ADBEBasicVideoGroup, ADBEVideoFPS, "Frame Rate", default_fps); // default sequence fps
-                            builder.add_dropdown_item_time(ADBEVideoFPS, 10594627200, "23.976");
+                            builder.add_dropdown_item_time(ADBEVideoFPS, 10594584000, "23.976");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 10584000000, "24");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 10160640000, "25");
-                            builder.add_dropdown_item_time(ADBEVideoFPS, 8475283200, "29.97");
+                            builder.add_dropdown_item_time(ADBEVideoFPS, 8475667200, "29.97");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 8467200000, "30");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 5080320000, "50");
-                            builder.add_dropdown_item_time(ADBEVideoFPS, 4237641600, "59.94");
+                            builder.add_dropdown_item_time(ADBEVideoFPS, 4237833600, "59.94");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 4233600000, "60");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 2822400000, "90");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 2540160000, "100");
-                            builder.add_dropdown_item_time(ADBEVideoFPS, 2118820800, "119.88");
+                            builder.add_dropdown_item_time(ADBEVideoFPS, 2118916800, "119.88");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 2116800000, "120");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 1764000000, "144");
                             builder.add_dropdown_item_time(ADBEVideoFPS, 1058400000, "240");
@@ -610,17 +610,17 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
 
     // Frame Rate
     rebuild_time_dropdown(ADBEVideoFPS, &[
-        (10594627200, "23.976"),
+        (10594584000, "23.976"),
         (10584000000, "24"),
         (10160640000, "25"),
-        (8475283200, "29.97"),
+        (8475667200, "29.97"),
         (8467200000, "30"),
         (5080320000, "50"),
-        (4237641600, "59.94"),
+        (4237833600, "59.94"),
         (4233600000, "60"),
         (2822400000, "90"),
         (2540160000, "100"),
-        (2118820800, "119.88"),
+        (2118916800, "119.88"),
         (2116800000, "120"),
         (1764000000, "144"),
         (1058400000, "240"),
