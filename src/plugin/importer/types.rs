@@ -35,6 +35,34 @@ pub struct CacheState {
     pub decoding_in_progress: HashSet<i32>,
 }
 
+/// Select the video/audio stream for the host's `streamIdx`.
+///
+/// `streamIdx` is an index within each media type; attached pictures (cover
+/// art) are never exposed as video streams. Falls back to the first stream of
+/// each type when the requested index does not exist.
+pub unsafe fn select_streams(fmt_ctx: *mut AVFormatContext, stream_idx: i32) -> (i32, i32) {
+    let mut videos = Vec::new();
+    let mut audios = Vec::new();
+    for i in 0..(*fmt_ctx).nb_streams {
+        let stream = *(*fmt_ctx).streams.add(i as usize);
+        let codecpar = (*stream).codecpar;
+        match (*codecpar).codec_type {
+            AVMEDIA_TYPE_VIDEO
+                if ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) == 0 =>
+            {
+                videos.push(i as i32)
+            }
+            AVMEDIA_TYPE_AUDIO => audios.push(i as i32),
+            _ => {}
+        }
+    }
+
+    let idx = stream_idx.max(0) as usize;
+    let video = videos.get(idx).or_else(|| videos.first()).copied().unwrap_or(-1);
+    let audio = audios.get(idx).or_else(|| audios.first()).copied().unwrap_or(-1);
+    (video, audio)
+}
+
 pub enum WorkerCommand {
     DecodeVideoFrame(i32),
     Terminate,

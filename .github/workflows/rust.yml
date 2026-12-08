@@ -91,8 +91,16 @@ jobs:
         if-no-files-found: error
 
   build-macos:
-    name: Build Plugin (macOS)
-    runs-on: macos-latest
+    name: Build Plugin (macOS ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest      # macOS 26 arm64
+            arch: arm64
+          - runner: macos-26-intel    # macOS 26 x64
+            arch: x64
+    runs-on: ${{ matrix.runner }}
 
     steps:
     - name: Checkout repository
@@ -149,27 +157,47 @@ jobs:
     - name: Build plugin in Release Mode (macOS)
       run: cargo build --release --locked
 
-    - name: Parse cargo version
-      id: get_version
+    - name: Upload macOS library (${{ matrix.arch }})
+      uses: actions/upload-artifact@v7
+      with:
+        name: NukeAV-macOS-${{ matrix.arch }}
+        path: target/release/libNukeAV.dylib
+        compression-level: 0
+        if-no-files-found: error
+
+  package-macos:
+    name: Package Universal macOS Bundle
+    runs-on: macos-latest
+    needs: [ build-macos ]
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v5
+
+    - name: Download both architectures
+      uses: actions/download-artifact@v7
+      with:
+        path: artifacts
+
+    - name: Build universal bundle
       shell: bash
       run: |
-        VERSION=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+        VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
         if [[ "v$VERSION" != "$GITHUB_REF_NAME" ]]; then
           echo "::error::Cargo version $VERSION does not match release tag $GITHUB_REF_NAME"
           exit 1
         fi
-        echo "version=$VERSION" >> $GITHUB_OUTPUT
 
-    - name: Package macOS Bundle
-      shell: bash
-      run: |
-        VERSION="${{ steps.get_version.outputs.version }}"
         mkdir -p output/NukeAV.bundle/Contents/MacOS
+        lipo -create \
+          artifacts/NukeAV-macOS-arm64/libNukeAV.dylib \
+          artifacts/NukeAV-macOS-x64/libNukeAV.dylib \
+          -output output/NukeAV.bundle/Contents/MacOS/NukeAV
+        lipo -info output/NukeAV.bundle/Contents/MacOS/NukeAV
+        chmod +x output/NukeAV.bundle/Contents/MacOS/NukeAV
+        # lipo invalidates the per-slice signature; sign the universal binary.
+        codesign --force --sign - output/NukeAV.bundle/Contents/MacOS/NukeAV
 
-        # Copy compiled dynamic library as the bundle executable
-        cp target/release/libNukeAV.dylib output/NukeAV.bundle/Contents/MacOS/NukeAV
-
-        # Generate Info.plist dynamically
         cat <<EOF > output/NukeAV.bundle/Contents/Info.plist
         <?xml version="1.0" encoding="UTF-8"?>
         <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -194,14 +222,11 @@ jobs:
         </dict>
         </plist>
         EOF
-        echo "macOS Bundle prepared at output/NukeAV.bundle"
 
-        # Zip the bundle so it uploads as a single file asset
         cd output
         zip -r NukeAV-macOS.zip NukeAV.bundle
-        echo "Zipped bundle at output/NukeAV-macOS.zip"
 
-    - name: Upload macOS Build Artifact
+    - name: Upload universal macOS artifact
       uses: actions/upload-artifact@v7
       with:
         name: NukeAV-macOS-Artifact
@@ -214,7 +239,7 @@ jobs:
     runs-on: ubuntu-latest
     # Only run on tag pushes, after both builds succeed
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [ build-windows, build-macos ]
+    needs: [ build-windows, package-macos ]
     
     # КЛЮЧОВЕ ВИПРАВЛЕННЯ: Надаємо екшену права на створення релізу
     permissions:

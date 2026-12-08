@@ -89,20 +89,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         return malUnknownError as prMALError;
     }
 
-    let mut video_stream_idx = -1;
-    let mut audio_stream_idx = -1;
-    for i in 0..(*fmt_ctx).nb_streams {
-        let stream = *(*fmt_ctx).streams.add(i as usize);
-        let codec_par = (*stream).codecpar;
-        if (*codec_par).codec_type == AVMEDIA_TYPE_VIDEO
-            && video_stream_idx == -1
-            && ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) == 0
-        {
-            video_stream_idx = i as i32;
-        } else if (*codec_par).codec_type == AVMEDIA_TYPE_AUDIO && audio_stream_idx == -1 {
-            audio_stream_idx = i as i32;
-        }
-    }
+    let (video_stream_idx, audio_stream_idx) =
+        crate::importer::types::select_streams(fmt_ctx, stream_idx);
 
     if video_stream_idx == -1 {
         avformat_close_input(&mut fmt_ctx);

@@ -76,16 +76,8 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         return malUnknownError as prMALError;
     }
 
-    let mut video_stream_idx = -1;
-    for i in 0..(*fmt_ctx).nb_streams {
-        let stream = *(*fmt_ctx).streams.add(i as usize);
-        if (*(*stream).codecpar).codec_type == AVMEDIA_TYPE_VIDEO
-            && ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) == 0
-        {
-            video_stream_idx = i as i32;
-            break;
-        }
-    }
+    let (video_stream_idx, audio_stream_idx) =
+        crate::importer::types::select_streams(fmt_ctx, file_open.inStreamIdx);
 
     if video_stream_idx == -1 {
         avformat_close_input(&mut fmt_ctx);
@@ -186,16 +178,6 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         avcodec_free_context(&mut codec_ctx);
         avformat_close_input(&mut fmt_ctx);
         return malUnknownError as prMALError;
-    }
-
-    // Audio stream discovery
-    let mut audio_stream_idx = -1;
-    for i in 0..(*fmt_ctx).nb_streams {
-        let stream = *(*fmt_ctx).streams.add(i as usize);
-        if (*(*stream).codecpar).codec_type == AVMEDIA_TYPE_AUDIO {
-            audio_stream_idx = i as i32;
-            break;
-        }
     }
 
     let mut audio_codec_ctx: *mut AVCodecContext = ptr::null_mut();

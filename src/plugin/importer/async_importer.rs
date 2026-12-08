@@ -1,9 +1,9 @@
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::mem::ManuallyDrop;
 use std::os::raw::c_int;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::*;
 use crate::importer::types::{ImporterData, ImporterShared, WorkerCommand};
@@ -45,6 +45,16 @@ pub struct AsyncImporterData {
     wait_cv: Condvar,
     /// Set by aiClose; new calls are rejected once it is set.
     closing: AtomicBool,
+}
+
+/// Maps the opaque pointer handed to the host to the live async importer.
+/// The registry owns the base `Arc`, so calls never reconstruct an `Arc` from
+/// a host record pointer and `aiClose` cannot free data a call is about to
+/// clone: a late call simply finds no entry.
+static ASYNC_INSTANCES: OnceLock<Mutex<HashMap<usize, Arc<AsyncImporterData>>>> = OnceLock::new();
+
+fn async_instances() -> &'static Mutex<HashMap<usize, Arc<AsyncImporterData>>> {
+    ASYNC_INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 // -----------------------------------------------------------------------------
@@ -110,14 +120,17 @@ pub unsafe fn handle_create_async_importer(
         wait_cv: Condvar::new(),
         closing: AtomicBool::new(false),
     });
-    let async_data_raw = Arc::into_raw(async_data);
+    // The registry owns the base reference. The host only gets an opaque key.
+    let key = Arc::as_ptr(&async_data) as usize;
+    async_instances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, async_data);
 
-    // Ownership is transferred to Premiere via outAsyncPrivateData.
-    // Do NOT store in ImporterData to avoid double-free/leak ambiguity.
     (*creation_rec).outAsyncEntry = Some(async_importer_entry);
-    (*creation_rec).outAsyncPrivateData = async_data_raw as *mut c_void;
+    (*creation_rec).outAsyncPrivateData = key as *mut c_void;
 
-    crate::log_debug!("handle_create_async_importer succeeded, async_data_raw: {:?}", async_data_raw);
+    crate::log_debug!("handle_create_async_importer succeeded, async key: {:x}", key);
 
     malNoError as prMALError
 }
@@ -138,13 +151,6 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
             aiUnknownError as prMALError
         }
     }
-}
-
-/// Clone the Arc stored in outAsyncPrivateData without consuming the owner's
-/// reference.
-unsafe fn async_data_from_raw(ptr: *mut c_void) -> Arc<AsyncImporterData> {
-    let base = ManuallyDrop::new(Arc::from_raw(ptr as *const AsyncImporterData));
-    Arc::clone(&base)
 }
 
 /// The entry point receives `inPrivateData` directly for aiFlush/aiClose, but
@@ -226,23 +232,32 @@ unsafe fn async_importer_entry_impl(selector: c_int, param: *mut c_void) -> prMA
     if private_data.is_null() {
         return aiUnknownError as prMALError;
     }
+    let key = private_data as usize;
+
+    let data = async_instances()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned();
+    let Some(data) = data else {
+        // Already closed (or never registered): do not touch the pointer.
+        return aiUnknownError as prMALError;
+    };
 
     if selector == aiClose as c_int {
-        let data = async_data_from_raw(private_data);
         {
-            let mut lock = data.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _lock = data.wait_lock.lock().unwrap_or_else(|e| e.into_inner());
             data.closing.store(true, Ordering::Release);
-            while data.in_flight.load(Ordering::Acquire) > 0 {
-                lock = data.wait_cv.wait(lock).unwrap_or_else(|e| e.into_inner());
-            }
         }
-        // Consume the owner's reference exactly once. In-flight calls hold
-        // their own Arc clones, so the allocation outlives them.
-        drop(Arc::from_raw(private_data as *const AsyncImporterData));
+        wait_for_in_flight(&data);
+        // In-flight calls hold their own Arc clones; removing the registry
+        // entry only drops the base reference.
+        async_instances()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&key);
         return aiNoError as prMALError;
     }
-
-    let data = async_data_from_raw(private_data);
 
     if selector == aiFlush as c_int {
         // The SDK requires aiFlush to block until executing requests finish.
