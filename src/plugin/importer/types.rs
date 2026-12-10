@@ -144,38 +144,6 @@ pub fn remove_instance(handle: *mut c_void) -> Option<Arc<ImporterShared>> {
     instances().lock().unwrap_or_else(|err| err.into_inner()).remove(&handle.addr())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cover_art_does_not_extend_stream_enumeration() {
-        unsafe {
-            let mut cover = std::mem::zeroed::<AVCodecParameters>();
-            cover.codec_type = AVMEDIA_TYPE_VIDEO;
-            let mut video = std::mem::zeroed::<AVCodecParameters>();
-            video.codec_type = AVMEDIA_TYPE_VIDEO;
-            let mut audio = std::mem::zeroed::<AVCodecParameters>();
-            audio.codec_type = AVMEDIA_TYPE_AUDIO;
-
-            let mut cover_stream = std::mem::zeroed::<AVStream>();
-            cover_stream.codecpar = &mut cover;
-            cover_stream.disposition = AV_DISPOSITION_ATTACHED_PIC as i32;
-            let mut audio_stream = std::mem::zeroed::<AVStream>();
-            audio_stream.codecpar = &mut audio;
-            let mut video_stream = std::mem::zeroed::<AVStream>();
-            video_stream.codecpar = &mut video;
-            let mut streams = [&mut cover_stream as *mut _, &mut audio_stream, &mut video_stream];
-            let mut input = std::mem::zeroed::<AVFormatContext>();
-            input.nb_streams = streams.len() as u32;
-            input.streams = streams.as_mut_ptr();
-
-            assert_eq!(select_streams(&mut input, 0), (2, 1));
-            assert_eq!(select_streams(&mut input, 1).0, -1);
-        }
-    }
-}
-
 impl Drop for ImporterShared {
     fn drop(&mut self) {
         // Stop background thread
@@ -238,6 +206,38 @@ impl Drop for ImporterShared {
             if !ffmpeg.audio_format_ctx.is_null() {
                 avformat_close_input(&mut ffmpeg.audio_format_ctx);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_art_does_not_extend_stream_enumeration() {
+        unsafe {
+            let mut cover = std::mem::zeroed::<AVCodecParameters>();
+            cover.codec_type = AVMEDIA_TYPE_VIDEO;
+            let mut video = std::mem::zeroed::<AVCodecParameters>();
+            video.codec_type = AVMEDIA_TYPE_VIDEO;
+            let mut audio = std::mem::zeroed::<AVCodecParameters>();
+            audio.codec_type = AVMEDIA_TYPE_AUDIO;
+
+            let mut cover_stream = std::mem::zeroed::<AVStream>();
+            cover_stream.codecpar = &mut cover;
+            cover_stream.disposition = AV_DISPOSITION_ATTACHED_PIC as i32;
+            let mut audio_stream = std::mem::zeroed::<AVStream>();
+            audio_stream.codecpar = &mut audio;
+            let mut video_stream = std::mem::zeroed::<AVStream>();
+            video_stream.codecpar = &mut video;
+            let mut streams = [&mut cover_stream as *mut _, &mut audio_stream, &mut video_stream];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+
+            assert_eq!(select_streams(&mut input, 0), (2, 1));
+            assert_eq!(select_streams(&mut input, 1).0, -1);
         }
     }
 }
