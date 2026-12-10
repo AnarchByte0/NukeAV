@@ -12,6 +12,7 @@ pub struct CachedMetadata {
     pub width: i32,
     pub height: i32,
     pub bit_depth: u8,
+    pub has_video: bool,
     pub has_audio: bool,
     pub audio_channels: i32,
     pub audio_sample_rate: f32,
@@ -59,15 +60,22 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     if let Ok(guard) = cache.lock()
         && let Some(cached) = guard.get(&cache_key) {
             crate::log_debug!("handle_get_info8: METADATA CACHE HIT for {} stream {}", path_str, stream_idx);
-            file_info.hasVideo = 1;
-            file_info.vidInfo.imageWidth = cached.width;
-            file_info.vidInfo.imageHeight = cached.height;
-            file_info.vidInfo.depth = if cached.bit_depth > 8 { 40 } else { 32 };
-            file_info.vidInfo.frameRate = cached.frame_rate;
-            file_info.vidScale = cached.vid_scale;
-            file_info.vidSampleSize = cached.vid_sample_size;
-            file_info.vidDuration = cached.vid_duration;
-            file_info.vidDurationInFrames = cached.vid_duration_frames;
+            file_info.hasVideo = if cached.has_video { 1 } else { 0 };
+            if cached.has_video {
+                file_info.vidInfo.imageWidth = cached.width;
+                file_info.vidInfo.imageHeight = cached.height;
+                file_info.vidInfo.depth = if cached.bit_depth > 8 { 40 } else { 32 };
+                file_info.vidInfo.frameRate = cached.frame_rate;
+                file_info.vidScale = cached.vid_scale;
+                file_info.vidSampleSize = cached.vid_sample_size;
+                file_info.vidDuration = cached.vid_duration;
+                file_info.vidDurationInFrames = cached.vid_duration_frames;
+                file_info.vidInfo.supportsAsyncIO = 1;
+                file_info.vidInfo.supportsGetSourceVideo = 1;
+            } else {
+                file_info.vidInfo.supportsAsyncIO = 0;
+                file_info.vidInfo.supportsGetSourceVideo = 0;
+            }
             file_info.hasAudio = if cached.has_audio { 1 } else { 0 };
             if cached.has_audio {
                 file_info.audInfo.numChannels = cached.audio_channels;
@@ -78,8 +86,6 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
                 file_info.audDuration = 0;
             }
             file_info.accessModes = kRandomAccessImport;
-            file_info.vidInfo.supportsAsyncIO = 1;
-            file_info.vidInfo.supportsGetSourceVideo = 1;
             return malNoError as prMALError;
         }
 
@@ -100,7 +106,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     let (video_stream_idx, audio_stream_idx) =
         crate::importer::types::select_streams(fmt_ctx, stream_idx);
 
-    if video_stream_idx == -1 {
+    if video_stream_idx == -1 && audio_stream_idx == -1 {
         avformat_close_input(&mut fmt_ctx);
         return if stream_idx == 0 {
             PrImporterReturnValue_imBadFile as prMALError
@@ -109,6 +115,26 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         };
     }
 
+    let mut bit_depth = 8;
+    let mut duration_sec = 0.0;
+
+    file_info.hasVideo = 0;
+    file_info.hasAudio = 0;
+    file_info.vidInfo.imageWidth = 0;
+    file_info.vidInfo.imageHeight = 0;
+    file_info.vidInfo.depth = 0;
+    file_info.vidInfo.frameRate = 0;
+    file_info.vidInfo.supportsAsyncIO = 0;
+    file_info.vidInfo.supportsGetSourceVideo = 0;
+    file_info.vidScale = 0;
+    file_info.vidSampleSize = 0;
+    file_info.vidDuration = 0;
+    file_info.vidDurationInFrames = 0;
+    file_info.audInfo.numChannels = 0;
+    file_info.audInfo.sampleRate = 0.0;
+    file_info.audDuration = 0;
+
+    if video_stream_idx != -1 {
     let video_stream = *(*fmt_ctx).streams.add(video_stream_idx as usize);
     let video_codec_par = (*video_stream).codecpar;
 
@@ -133,7 +159,6 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
 
     let pix_fmt = (*video_codec_par).format;
     let desc = av_pix_fmt_desc_get(pix_fmt);
-    let mut bit_depth = 8;
     if !desc.is_null() {
         bit_depth = (*desc).comp[0].depth;
     }
@@ -167,7 +192,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
 
     let video_time_base = (*video_stream).time_base;
     let video_duration_ts = (*video_stream).duration;
-    let duration_sec = if video_duration_ts > 0 {
+    duration_sec = if video_duration_ts > 0 {
         video_duration_ts as f64 * (video_time_base.num as f64 / video_time_base.den as f64)
     } else if (*fmt_ctx).duration > 0 {
         (*fmt_ctx).duration as f64 / AV_TIME_BASE as f64
@@ -186,6 +211,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         file_info.vidDuration = 0;
         file_info.vidDurationInFrames = 0;
     }
+    } // if video_stream_idx != -1
 
     if audio_stream_idx != -1 {
         let audio_stream = *(*fmt_ctx).streams.add(audio_stream_idx as usize);
@@ -198,12 +224,17 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         
         let audio_time_base = (*audio_stream).time_base;
         let audio_duration_ts = (*audio_stream).duration;
+        let container_duration = if (*fmt_ctx).duration > 0 {
+            (*fmt_ctx).duration as f64 / AV_TIME_BASE as f64
+        } else {
+            0.0
+        };
         let aud_dur_sec = if audio_duration_ts > 0 {
             audio_duration_ts as f64 * (audio_time_base.num as f64 / audio_time_base.den as f64)
         } else if duration_sec > 0.0 {
             duration_sec
         } else {
-            0.0
+            container_duration
         };
         file_info.audDuration = (aud_dur_sec * (*audio_codec_par).sample_rate as f64) as i64;
     } else {
@@ -214,13 +245,16 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     }
 
     file_info.accessModes = kRandomAccessImport;
-    file_info.vidInfo.supportsAsyncIO = 1;
-    file_info.vidInfo.supportsGetSourceVideo = 1;
+    if video_stream_idx != -1 {
+        file_info.vidInfo.supportsAsyncIO = 1;
+        file_info.vidInfo.supportsGetSourceVideo = 1;
+    }
 
     let metadata = CachedMetadata {
         width: file_info.vidInfo.imageWidth,
         height: file_info.vidInfo.imageHeight,
         bit_depth: bit_depth as u8,
+        has_video: file_info.hasVideo != 0,
         has_audio: file_info.hasAudio != 0,
         audio_channels: file_info.audInfo.numChannels,
         audio_sample_rate: file_info.audInfo.sampleRate,

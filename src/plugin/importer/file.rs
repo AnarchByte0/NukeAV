@@ -75,7 +75,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     let (video_stream_idx, audio_stream_idx) =
         crate::importer::types::select_streams(fmt_ctx, file_open.inStreamIdx);
 
-    if video_stream_idx == -1 {
+    if video_stream_idx == -1 && audio_stream_idx == -1 {
         avformat_close_input(&mut fmt_ctx);
         return if file_open.inStreamIdx <= 0 {
             PrImporterReturnValue_imBadFile as prMALError
@@ -84,6 +84,12 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         };
     }
 
+    let mut codec_ctx: *mut AVCodecContext = ptr::null_mut();
+    let mut hw_device_ctx: *mut AVBufferRef = ptr::null_mut();
+
+    // Audio-only files (e.g. Opus with cover art) are valid: skip the video
+    // decoder and worker in that case.
+    if video_stream_idx != -1 {
     let video_stream = *(*fmt_ctx).streams.add(video_stream_idx as usize);
     let video_codec_par = (*video_stream).codecpar;
     
@@ -112,7 +118,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         return malUnknownError as prMALError;
     }
 
-    let mut codec_ctx = avcodec_alloc_context3(codec);
+    codec_ctx = avcodec_alloc_context3(codec);
     if codec_ctx.is_null() {
         avformat_close_input(&mut fmt_ctx);
         return malUnknownError as prMALError;
@@ -129,7 +135,6 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     (*codec_ctx).thread_count = 0; // Auto-detect core count
     (*codec_ctx).thread_type = crate::ffmpeg_ffi::FF_THREAD_SLICE as i32;
 
-    let mut hw_device_ctx: *mut AVBufferRef = ptr::null_mut();
     let mut chosen_hw_name = "disabled (software fallback)";
 
     if crate::utils::importer::is_gpu_acceleration_enabled() {
@@ -179,6 +184,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         avformat_close_input(&mut fmt_ctx);
         return malUnknownError as prMALError;
     }
+    } // if video_stream_idx != -1
 
     let mut audio_codec_ctx: *mut AVCodecContext = ptr::null_mut();
     let mut audio_frame: *mut AVFrame = ptr::null_mut();
@@ -278,15 +284,19 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     ));
 
     let (worker_tx, rx) = std::sync::mpsc::channel();
-    
-    // Spawn background worker thread
-    let ffmpeg_clone = Arc::clone(&ffmpeg_ctx);
-    let cache_clone = Arc::clone(&cache);
-    let video_stream_idx_val = video_stream_idx;
-    
-    let worker_thread = std::thread::spawn(move || {
-        crate::importer::image::worker_thread_loop(ffmpeg_clone, video_stream_idx_val, cache_clone, rx);
-    });
+
+    // The decode worker only exists for files with a video stream.
+    let worker_thread = if video_stream_idx != -1 {
+        let ffmpeg_clone = Arc::clone(&ffmpeg_ctx);
+        let cache_clone = Arc::clone(&cache);
+        let video_stream_idx_val = video_stream_idx;
+        Some(std::thread::spawn(move || {
+            crate::importer::image::worker_thread_loop(ffmpeg_clone, video_stream_idx_val, cache_clone, rx);
+        }))
+    } else {
+        drop(rx);
+        None
+    };
 
     let audio_channels = if audio_stream_idx != -1 {
         let stream = *(*fmt_ctx).streams.add(audio_stream_idx as usize);
@@ -302,7 +312,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         audio_channels,
         cache,
         worker_tx,
-        worker_thread: Mutex::new(Some(worker_thread)),
+        worker_thread: Mutex::new(worker_thread),
         audio: Mutex::new(AudioBufferState {
             buffer: audio_buffer,
             start_sample: 0,

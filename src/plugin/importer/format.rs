@@ -40,6 +40,18 @@ pub unsafe fn handle_get_ind_format(param1: *mut c_void, param2: *mut c_void) ->
         copy_c_str("mov", &mut format_rec.PlatformExtension);
         format_rec.flags = 0;
         malNoError as prMALError
+    } else if index == 4 {
+        // Audio-only Opus/Ogg (may carry cover art as an attached picture)
+        format_rec.filetype = i32::from_be_bytes(*b"OggS");
+        copy_c_str("Opus Audio (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("opus", &mut format_rec.FormatShortName);
+        // Multiple extensions are null-separated (PrSDKImport.h).
+        let extensions = b"opus\0ogg\0oga\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
+        format_rec.flags = 0;
+        malNoError as prMALError
     } else {
         imBadFormatIndex as prMALError
     }

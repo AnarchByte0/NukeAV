@@ -19,7 +19,10 @@ pub struct FFmpegEncoder {
     swr_ctx: *mut SwrContext,
     audio_frame: *mut AVFrame,
     audio_pts: i64,
-    audio_channels: i32,
+    /// Channels accepted by the encoder (may be fewer than the host's after
+    /// downmix).
+
+    audio_out_channels: i32,
     audio_in_sample_rate: i32,
     audio_buffer: Vec<Vec<f32>>,
     audio_sample_fmt: AVSampleFormat,
@@ -493,6 +496,7 @@ impl FFmpegEncoder {
         let mut audio_buffer = Vec::new();
         let mut audio_sample_fmt = AV_SAMPLE_FMT_FLTP;
         let mut audio_frame_size: usize = 1024;
+        let mut audio_out_channels = channels;
 
         if audio_enabled {
             let c_audio_codec_name = CString::new(audio_codec_name).map_err(|_| "Invalid audio codec name")?;
@@ -578,14 +582,76 @@ impl FFmpegEncoder {
             (*audio_codec_ctx).sample_rate = target_sample_rate;
             (*audio_codec_ctx).time_base = AVRational { num: 1, den: target_sample_rate };
 
-            av_channel_layout_default(&mut (*audio_codec_ctx).ch_layout, channels);
+            // Negotiate the channel layout: encoders such as Opus only accept
+            // mono/stereo, so 5.1 must be downmixed by swr instead of making
+            // avcodec_open2 fail.
+            let mut requested_layout: AVChannelLayout = core::mem::zeroed();
+            av_channel_layout_default(&mut requested_layout, channels);
+            let mut layout_list: *const c_void = ptr::null();
+            let mut layout_count: i32 = 0;
+            let mut chosen_layout: AVChannelLayout = core::mem::zeroed();
+            if avcodec_get_supported_config(
+                ptr::null(),
+                audio_codec,
+                AV_CODEC_CONFIG_CHANNEL_LAYOUT,
+                0,
+                &mut layout_list,
+                &mut layout_count,
+            ) >= 0
+                && !layout_list.is_null()
+                && layout_count > 0
+            {
+                let layouts = layout_list as *const AVChannelLayout;
+                let mut exact = false;
+                for i in 0..layout_count as usize {
+                    if av_channel_layout_compare(&requested_layout, layouts.add(i)) == 0 {
+                        av_channel_layout_copy(&mut chosen_layout, layouts.add(i));
+                        exact = true;
+                        break;
+                    }
+                }
+                if !exact {
+                    // Prefer the largest supported layout that fits within the
+                    // requested one (downmix); otherwise the smallest.
+                    let mut best: *const AVChannelLayout = ptr::null();
+                    for i in 0..layout_count as usize {
+                        let candidate = layouts.add(i);
+                        let nb = (*candidate).nb_channels;
+                        if nb <= channels && (best.is_null() || nb > (*best).nb_channels) {
+                            best = candidate;
+                        }
+                    }
+                    if best.is_null() {
+                        best = layouts;
+                        for i in 1..layout_count as usize {
+                            if (*layouts.add(i)).nb_channels < (*best).nb_channels {
+                                best = layouts.add(i);
+                            }
+                        }
+                    }
+                    av_channel_layout_copy(&mut chosen_layout, best);
+                }
+            } else {
+                av_channel_layout_copy(&mut chosen_layout, &requested_layout);
+            }
+            av_channel_layout_uninit(&mut requested_layout);
+
+            av_channel_layout_uninit(&mut (*audio_codec_ctx).ch_layout);
+            (*audio_codec_ctx).ch_layout = chosen_layout;
+            audio_out_channels = (*audio_codec_ctx).ch_layout.nb_channels;
             (*audio_codec_ctx).bit_rate = audio_bitrate as i64;
 
             if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_GLOBALHEADER) != 0 {
                 (*audio_codec_ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             }
 
-            let err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
+            let mut err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
+            if err == AVERROR_EXPERIMENTAL {
+                // The native Opus encoder is flagged experimental unless the
+                // caller opts in.
+                (*audio_codec_ctx).strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+                err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
+            }
             if err < 0 {
                 let mut errbuf = [0i8; 256];
                 av_strerror(err, errbuf.as_mut_ptr(), errbuf.len());
@@ -657,7 +723,7 @@ impl FFmpegEncoder {
                 return Err("Failed to allocate audio frame buffer".into());
             }
 
-            audio_buffer = vec![vec![0.0f32; 0]; channels as usize];
+            audio_buffer = vec![vec![0.0f32; 0]; audio_out_channels as usize];
         }
 
         // --- File I/O Setup ---
@@ -805,7 +871,7 @@ impl FFmpegEncoder {
             swr_ctx,
             audio_frame,
             audio_pts: 0,
-            audio_channels: channels,
+            audio_out_channels,
             audio_in_sample_rate: sample_rate,
             audio_buffer,
             audio_sample_fmt,
@@ -918,7 +984,7 @@ impl FFmpegEncoder {
                         av_packet_unref(self.pkt);
                     }
 
-                    for ch in 0..self.audio_channels as usize {
+                    for ch in 0..self.audio_out_channels as usize {
                         self.audio_buffer[ch].drain(0..frame_size);
                     }
                 }
@@ -939,7 +1005,7 @@ impl FFmpegEncoder {
             return Ok(());
         }
 
-        let channels = self.audio_channels as usize;
+        let channels = self.audio_out_channels as usize;
         let planar = av_sample_fmt_is_planar(self.audio_sample_fmt) != 0;
 
         if planar {
@@ -1020,7 +1086,7 @@ impl FFmpegEncoder {
     }
 
     unsafe fn fill_audio_frame(&mut self, samples: usize) {
-        let channels = self.audio_channels as usize;
+        let channels = self.audio_out_channels as usize;
         match self.audio_sample_fmt {
             AV_SAMPLE_FMT_FLTP => {
                 for ch in 0..channels {
@@ -1082,7 +1148,7 @@ impl FFmpegEncoder {
                 }
                 let fixed_frame_size = (*self.audio_codec_ctx).frame_size > 0;
                 let samples = if fixed_frame_size {
-                    for ch in 0..self.audio_channels as usize {
+                    for ch in 0..self.audio_out_channels as usize {
                         self.audio_buffer[ch].resize(self.audio_frame_size, 0.0);
                     }
                     self.audio_frame_size
@@ -1107,7 +1173,7 @@ impl FFmpegEncoder {
                     }
                 }
 
-                for ch in 0..self.audio_channels as usize {
+                for ch in 0..self.audio_out_channels as usize {
                     self.audio_buffer[ch].drain(0..samples);
                 }
             }

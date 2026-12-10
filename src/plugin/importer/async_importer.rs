@@ -77,6 +77,10 @@ pub unsafe fn handle_create_async_importer(
         crate::log_debug!("handle_create_async_importer failed: unknown file ref {:?}", file_ref);
         return malUnknownError as prMALError;
     };
+    if shared.video_stream_idx < 0 {
+        crate::log_debug!("handle_create_async_importer: audio-only file has no video stream");
+        return malUnknownError as prMALError;
+    }
 
     crate::log_debug!("handle_create_async_importer called, file_ref: {:?}", file_ref);
 
@@ -613,6 +617,9 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
     let Some(shared) = get_instance((*src_video).inPrivateData).or_else(|| get_instance(param1)) else {
         return malUnknownError as prMALError;
     };
+    if shared.video_stream_idx < 0 {
+        return malUnknownError as prMALError;
+    }
 
     let frame_time = (*src_video).inFrameTime;
     let num_formats = (*src_video).inNumFrameFormats;

@@ -14,6 +14,8 @@ const CONDVAR_TIMEOUT_SECS: u64 = 5;            // Condvar wait timeout
 // AV_NOPTS_VALUE = INT64_MIN (i64::MIN) per FFmpeg definition
 // Not exposed by bindgen, so we define it locally with the correct value
 const AV_NOPTS_VALUE: i64 = i64::MIN;
+// FFERRTAG('E','O','F',' ') = -541478725; function-like macro, not in bindgen output.
+const AVERROR_EOF: i32 = -541_478_725;
 
 fn pts_to_frame(pts: i64, start_time: i64, time_base: AVRational, avg_frame_rate: AVRational) -> i32 {
     let pts_offset = if start_time != AV_NOPTS_VALUE {
@@ -38,7 +40,11 @@ pub fn worker_thread_loop(
     rx: std::sync::mpsc::Receiver<WorkerCommand>,
 ) {
     let mut last_decoded_frame = -999999;
-    
+    // Kept across commands: at EOF a later request may decode nothing, and
+    // must still be clamped to the last frame seen earlier.
+    let mut last_frame_number = i32::MIN;
+    let mut last_frame_clone: *mut AVFrame = ptr::null_mut();
+
     while let Ok(cmd) = rx.recv() {
         match cmd {
             WorkerCommand::DecodeVideoFrame(requested_frame) => {
@@ -99,6 +105,8 @@ pub fn worker_thread_loop(
 
                     let mut decode_attempts = 0;
                     let mut overshoot_seeks = 0;
+                    let mut flushed = false;
+                    let mut reached_eof = false;
                     loop {
                         let receive_res = avcodec_receive_frame(ffmpeg.codec_ctx, ffmpeg.frame);
                         if receive_res == 0 {
@@ -131,6 +139,13 @@ pub fn worker_thread_loop(
                             };
                             
                             let decoded_frame = pts_to_frame(pts, start_time, time_base, avg_frame_rate);
+
+                            // Remember the last frame actually seen so an
+                            // end-of-stream request can be clamped instead of
+                            // failing forever.
+                            last_frame_number = decoded_frame;
+                            av_frame_free(&mut last_frame_clone);
+                            last_frame_clone = av_frame_clone(target_frame);
 
                             if decoded_frame == requested_frame {
                                 let cloned = av_frame_clone(target_frame);
@@ -200,6 +215,7 @@ pub fn worker_thread_loop(
                                     break;
                                 }
                                 avcodec_flush_buffers(ffmpeg.codec_ctx);
+                                flushed = false;
                                 continue;
                             }
                         // EAGAIN is platform-dependent (Linux/Windows 11, macOS 35):
@@ -215,19 +231,49 @@ pub fn worker_thread_loop(
                                 } else {
                                     av_packet_unref(ffmpeg.packet);
                                 }
-                            } else {
+                            } else if !flushed {
+                                flushed = true;
                                 let send_res = avcodec_send_packet(ffmpeg.codec_ctx, ptr::null_mut());
-                                if send_res < 0 {
+                                if send_res < 0 && send_res != AVERROR_EOF {
                                     break;
                                 }
+                            } else {
+                                reached_eof = true;
+                                break;
                             }
                         } else {
+                            if receive_res == AVERROR_EOF {
+                                reached_eof = true;
+                            }
                             break;
                         }
 
                         decode_attempts += 1;
                         if decode_attempts > MAX_DECODE_ATTEMPTS {
                             break;
+                        }
+                    }
+
+                    // At end of stream a request near the last frame is
+                    // clamped to it instead of failing forever (durations
+                    // often round past the real last frame). Keep a small
+                    // tolerance so a wild seek is still reported as an error.
+                    let near_end = last_frame_number != i32::MIN
+                        && (requested_frame as i64 - last_frame_number as i64).abs() <= 10;
+                    if reached_eof && near_end && !last_frame_clone.is_null() {
+                        let clamped = av_frame_clone(last_frame_clone);
+                        if !clamped.is_null() {
+                            let mut cache_guard = cache.0.lock().unwrap();
+                            let limit = crate::utils::importer::get_dynamic_cache_size();
+                            if cache_guard.frame_cache.len() >= limit
+                                && let Some(mut oldest) = cache_guard.frame_cache.pop_front()
+                            {
+                                av_frame_free(&mut oldest.frame);
+                            }
+                            cache_guard.frame_cache.push_back(CachedFrame {
+                                frame_number: requested_frame,
+                                frame: clamped,
+                            });
                         }
                     }
                 }
@@ -241,6 +287,9 @@ pub fn worker_thread_loop(
             }
             WorkerCommand::Terminate => break,
         }
+    }
+    unsafe {
+        av_frame_free(&mut last_frame_clone);
     }
 }
 
@@ -259,7 +308,7 @@ pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> p
 /// importer.
 pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) -> prMALError {
     let import_image = param2 as *mut imImportImageRec;
-    if import_image.is_null() {
+    if import_image.is_null() || shared.video_stream_idx < 0 {
         return malUnknownError as prMALError;
     }
     let import_image = &mut *import_image;
