@@ -1,7 +1,9 @@
 use crate::ffmpeg_ffi::*;
-use std::sync::{Arc, Mutex, Condvar};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex, Condvar, OnceLock};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::Sender;
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::thread::JoinHandle;
 
 #[derive(Clone)]
@@ -38,8 +40,8 @@ pub struct CacheState {
 /// Select the video/audio stream for the host's `streamIdx`.
 ///
 /// `streamIdx` is an index within each media type; attached pictures (cover
-/// art) are never exposed as video streams. Falls back to the first stream of
-/// each type when the requested index does not exist.
+/// art) are never exposed as video streams. A missing video terminates
+/// Premiere's stream enumeration. An unpaired video uses the first audio track.
 pub unsafe fn select_streams(fmt_ctx: *mut AVFormatContext, stream_idx: i32) -> (i32, i32) {
     let mut videos = Vec::new();
     let mut audios = Vec::new();
@@ -58,7 +60,7 @@ pub unsafe fn select_streams(fmt_ctx: *mut AVFormatContext, stream_idx: i32) -> 
     }
 
     let idx = stream_idx.max(0) as usize;
-    let video = videos.get(idx).or_else(|| videos.first()).copied().unwrap_or(-1);
+    let video = videos.get(idx).copied().unwrap_or(-1);
     let audio = audios.get(idx).or_else(|| audios.first()).copied().unwrap_or(-1);
     (video, audio)
 }
@@ -86,7 +88,7 @@ unsafe impl Send for CachedSws {}
 unsafe impl Sync for CachedSws {}
 
 /// Mutable audio decode state, owned behind a Mutex so importer callbacks
-/// only ever hold a shared reference to ImporterData.
+/// only ever hold a shared reference to ImporterShared.
 pub struct AudioBufferState {
     pub buffer: Vec<Vec<f32>>,
     pub start_sample: i64,
@@ -119,9 +121,59 @@ pub struct ImporterShared {
 unsafe impl Send for ImporterShared {}
 unsafe impl Sync for ImporterShared {}
 
-/// Per-file instance data owned by the host.
-pub struct ImporterData {
-    pub shared: Arc<ImporterShared>,
+// Premiere can supply an invalid file handle or call back after close.
+// Resolve opaque instance IDs before accessing the importer state.
+static INSTANCES: OnceLock<Mutex<HashMap<usize, Arc<ImporterShared>>>> = OnceLock::new();
+static NEXT_INSTANCE: AtomicUsize = AtomicUsize::new(1);
+
+fn instances() -> &'static Mutex<HashMap<usize, Arc<ImporterShared>>> {
+    INSTANCES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn register_instance(shared: Arc<ImporterShared>) -> *mut c_void {
+    let id = NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed);
+    instances().lock().unwrap_or_else(|err| err.into_inner()).insert(id, shared);
+    std::ptr::without_provenance_mut(id)
+}
+
+pub fn get_instance(handle: *mut c_void) -> Option<Arc<ImporterShared>> {
+    instances().lock().unwrap_or_else(|err| err.into_inner()).get(&handle.addr()).cloned()
+}
+
+pub fn remove_instance(handle: *mut c_void) -> Option<Arc<ImporterShared>> {
+    instances().lock().unwrap_or_else(|err| err.into_inner()).remove(&handle.addr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_art_does_not_extend_stream_enumeration() {
+        unsafe {
+            let mut cover = std::mem::zeroed::<AVCodecParameters>();
+            cover.codec_type = AVMEDIA_TYPE_VIDEO;
+            let mut video = std::mem::zeroed::<AVCodecParameters>();
+            video.codec_type = AVMEDIA_TYPE_VIDEO;
+            let mut audio = std::mem::zeroed::<AVCodecParameters>();
+            audio.codec_type = AVMEDIA_TYPE_AUDIO;
+
+            let mut cover_stream = std::mem::zeroed::<AVStream>();
+            cover_stream.codecpar = &mut cover;
+            cover_stream.disposition = AV_DISPOSITION_ATTACHED_PIC as i32;
+            let mut audio_stream = std::mem::zeroed::<AVStream>();
+            audio_stream.codecpar = &mut audio;
+            let mut video_stream = std::mem::zeroed::<AVStream>();
+            video_stream.codecpar = &mut video;
+            let mut streams = [&mut cover_stream as *mut _, &mut audio_stream, &mut video_stream];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+
+            assert_eq!(select_streams(&mut input, 0), (2, 1));
+            assert_eq!(select_streams(&mut input, 1).0, -1);
+        }
+    }
 }
 
 impl Drop for ImporterShared {

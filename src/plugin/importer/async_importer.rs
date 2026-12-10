@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::*;
-use crate::importer::types::{ImporterData, ImporterShared, WorkerCommand};
+use crate::importer::types::{get_instance, ImporterShared, WorkerCommand};
 
 /// Convert a Premiere PrTime tick value to a frame number.
 ///
@@ -72,16 +72,13 @@ pub unsafe fn handle_create_async_importer(
         return malUnknownError as prMALError;
     }
 
-    let file_ref = (*creation_rec).inPrivateData; // ImporterData*
-    if file_ref.is_null() {
-        crate::log_debug!("handle_create_async_importer failed: file_ref is null");
+    let file_ref = (*creation_rec).inPrivateData;
+    let Some(shared) = get_instance(file_ref) else {
+        crate::log_debug!("handle_create_async_importer failed: unknown file ref {:?}", file_ref);
         return malUnknownError as prMALError;
-    }
+    };
 
     crate::log_debug!("handle_create_async_importer called, file_ref: {:?}", file_ref);
-
-    let importer_data = &*(file_ref as *const ImporterData);
-    let shared = Arc::clone(&importer_data.shared);
 
     let (vid_width, vid_height, fps_num, fps_den) = {
         let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
@@ -609,12 +606,13 @@ unsafe fn do_decode(
 }
 
 pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1: *mut c_void, param2: *mut c_void) -> prMALError {
-    let importer_data = param1 as *const ImporterData;
     let src_video = param2 as *mut imSourceVideoRec;
-    if importer_data.is_null() || src_video.is_null() || std_parms.is_null() {
+    if src_video.is_null() || std_parms.is_null() {
         return malUnknownError as prMALError;
     }
-    let shared = &*(*importer_data).shared;
+    let Some(shared) = get_instance((*src_video).inPrivateData).or_else(|| get_instance(param1)) else {
+        return malUnknownError as prMALError;
+    };
 
     let frame_time = (*src_video).inFrameTime;
     let num_formats = (*src_video).inNumFrameFormats;
@@ -768,7 +766,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
         
-        let result = do_decode(shared, frame_number, width, height, rowbytes, chosen_fmt, dst);
+        let result = do_decode(&shared, frame_number, width, height, rowbytes, chosen_fmt, dst);
         release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
@@ -820,7 +818,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
         return malUnknownError as prMALError;
     }
     
-    let decode_result = do_decode(shared, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
+    let decode_result = do_decode(&shared, frame_number, width, height, rowbytes, chosen_fmt, dst_ptr);
     
     if decode_result != malNoError as prMALError {
         if let Some(dispose) = ppix_suite.Dispose {

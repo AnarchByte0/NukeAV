@@ -46,16 +46,12 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
 
     // Premiere can call imOpenFile8 again for a file that was only "quieted"
     // (imQuietFile keeps the private data alive). Reusing the existing
-    // ImporterData avoids leaking it and avoids spawning a second worker
+    // the registered state avoids leaking it and avoids spawning a second worker
     // thread for the same file.
-    let existing = if !(*file_ref_ptr).is_null() {
-        *file_ref_ptr
-    } else {
-        file_open.privatedata
-    };
-    if !existing.is_null() {
-        file_open.privatedata = existing;
-        *file_ref_ptr = existing;
+    let private_data = file_open.privatedata;
+    if get_instance(private_data).is_some() {
+        *file_ref_ptr = private_data;
+        file_open.fileinfo.fileref = private_data;
         return malNoError as prMALError;
     }
 
@@ -81,7 +77,11 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
 
     if video_stream_idx == -1 {
         avformat_close_input(&mut fmt_ctx);
-        return malUnknownError as prMALError;
+        return if file_open.inStreamIdx <= 0 {
+            PrImporterReturnValue_imBadFile as prMALError
+        } else {
+            PrImporterReturnValue_imBadStreamIndex as prMALError
+        };
     }
 
     let video_stream = *(*fmt_ctx).streams.add(video_stream_idx as usize);
@@ -314,11 +314,10 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         sws_cache: Mutex::new(None),
     });
 
-    let importer_data = Box::new(ImporterData { shared });
-
-    let raw_data = Box::into_raw(importer_data);
-    file_open.privatedata = raw_data as *mut c_void;
-    *file_ref_ptr = raw_data as *mut c_void;
+    let handle = register_instance(shared);
+    file_open.privatedata = handle;
+    file_open.fileinfo.fileref = handle;
+    *file_ref_ptr = handle;
 
     malNoError as prMALError
 }
@@ -328,18 +327,15 @@ pub unsafe fn handle_quiet_file(_param1: *mut c_void) -> prMALError {
     malNoError as prMALError
 }
 
-pub unsafe fn handle_close_file(file_ref_ptr: *mut c_void, param1: *mut c_void) -> prMALError {
-    let file_ref = param1;
-    if !file_ref.is_null() {
-        let _ = Box::from_raw(file_ref as *mut ImporterData);
-    }
-    // The host keeps the imFileRef slot across open/close cycles. Clear it if
-    // it still points at the data we just freed, so a later imOpenFile8 does
-    // not treat it as live private data.
+pub unsafe fn handle_close_file(file_ref_ptr: *mut c_void, private_data: *mut c_void) -> prMALError {
+    let mut closed = remove_instance(private_data);
     if !file_ref_ptr.is_null() {
         let slot = file_ref_ptr as *mut *mut c_void;
-        if *slot == file_ref {
-            *slot = ptr::null_mut();
+        if closed.is_none() {
+            closed = remove_instance(*slot);
+        }
+        if closed.is_some() {
+            *slot = ptr::without_provenance_mut(usize::MAX);
         }
     }
     malNoError as prMALError

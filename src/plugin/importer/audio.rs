@@ -2,24 +2,20 @@ use std::ffi::c_void;
 use std::ptr;
 use crate::*;
 use crate::ffmpeg_ffi::*;
-use crate::importer::types::ImporterData;
+use crate::importer::types::get_instance;
 
 // AV_NOPTS_VALUE = INT64_MIN (i64::MIN) per FFmpeg definition
 const AV_NOPTS_VALUE: i64 = i64::MIN;
 
 pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> prMALError {
-    let file_ref = param1;
-    if file_ref.is_null() {
-        return malUnknownError as prMALError;
-    }
-    let importer_data = &*(file_ref as *const ImporterData);
-    let shared = &*importer_data.shared;
-
     let import_audio = param2 as *mut imImportAudioRec7;
     if import_audio.is_null() {
         return malUnknownError as prMALError;
     }
     let import_audio = &mut *import_audio;
+    let Some(shared) = get_instance(import_audio.privateData).or_else(|| get_instance(param1)) else {
+        return malUnknownError as prMALError;
+    };
 
     let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
     if ffmpeg.audio_codec_ctx.is_null() {
@@ -229,8 +225,9 @@ pub unsafe fn handle_get_peak_audio(file_ref: *mut c_void, param: *mut c_void) -
     let peak_rec = &mut *peak_rec;
 
     let num_samples = peak_rec.inNumSampleFrames as usize;
-    let importer_data = &*(file_ref as *const ImporterData);
-    let shared = &*importer_data.shared;
+    let Some(shared) = get_instance(file_ref) else {
+        return malUnknownError as prMALError;
+    };
 
     let num_channels = {
         let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());

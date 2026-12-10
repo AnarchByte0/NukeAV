@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr;
 use crate::*;
 use crate::ffmpeg_ffi::*;
-use crate::importer::types::{ImporterData, ImporterShared, CachedFrame, WorkerCommand, CacheState, FFmpegContext, SwsParams, CachedSws};
+use crate::importer::types::{get_instance, ImporterShared, CachedFrame, WorkerCommand, CacheState, FFmpegContext, SwsParams, CachedSws};
 use std::sync::{Arc, Mutex, Condvar};
 use std::time::Duration;
 
@@ -245,16 +245,18 @@ pub fn worker_thread_loop(
 }
 
 pub unsafe fn handle_import_image(param1: *mut c_void, param2: *mut c_void) -> prMALError {
-    let file_ref = param1;
-    if file_ref.is_null() {
+    let request = param2.cast::<imImportImageRec>();
+    if request.is_null() {
         return malUnknownError as prMALError;
     }
-    let importer_data = &*(file_ref as *const ImporterData);
-    import_image_shared(&importer_data.shared, param2)
+    let Some(shared) = get_instance((*request).privatedata).or_else(|| get_instance(param1)) else {
+        return malUnknownError as prMALError;
+    };
+    import_image_shared(&shared, param2)
 }
 
 /// Shared implementation used by the synchronous selector and the async
-/// importer (which has no ImporterData of its own).
+/// importer.
 pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) -> prMALError {
     let import_image = param2 as *mut imImportImageRec;
     if import_image.is_null() {

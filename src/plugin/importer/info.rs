@@ -16,6 +16,8 @@ pub struct CachedMetadata {
     pub audio_channels: i32,
     pub audio_sample_rate: f32,
     pub frame_rate: i64,
+    pub vid_scale: i32,
+    pub vid_sample_size: i32,
     pub vid_duration: i32,
     pub vid_duration_frames: i64,
     pub aud_duration: i64,
@@ -46,7 +48,11 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         .unwrap_or(0);
     let file_size = file_meta.map(|m| m.len()).unwrap_or(0);
     // imFileInfoRec8 is packed: copy the field instead of taking a reference.
-    let stream_idx = file_info.streamIdx;
+    let stream_idx = file_info.streamIdx.max(0);
+    let file_ref = file_access.fileref;
+    if crate::importer::types::get_instance(file_ref).is_some() {
+        file_info.privatedata = file_ref;
+    }
     let cache_key: MetadataKey = (path_str.clone(), mtime_ms, file_size, stream_idx);
 
     let cache = METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -58,6 +64,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
             file_info.vidInfo.imageHeight = cached.height;
             file_info.vidInfo.depth = if cached.bit_depth > 8 { 40 } else { 32 };
             file_info.vidInfo.frameRate = cached.frame_rate;
+            file_info.vidScale = cached.vid_scale;
+            file_info.vidSampleSize = cached.vid_sample_size;
             file_info.vidDuration = cached.vid_duration;
             file_info.vidDurationInFrames = cached.vid_duration_frames;
             file_info.hasAudio = if cached.has_audio { 1 } else { 0 };
@@ -94,7 +102,11 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
 
     if video_stream_idx == -1 {
         avformat_close_input(&mut fmt_ctx);
-        return malUnknownError as prMALError;
+        return if stream_idx == 0 {
+            PrImporterReturnValue_imBadFile as prMALError
+        } else {
+            PrImporterReturnValue_imBadStreamIndex as prMALError
+        };
     }
 
     let video_stream = *(*fmt_ctx).streams.add(video_stream_idx as usize);
@@ -142,8 +154,12 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     let fps_num = stream_rate.num as i64;
     let fps_den = stream_rate.den as i64;
     if fps_den > 0 && fps_num > 0 {
+        file_info.vidScale = stream_rate.num;
+        file_info.vidSampleSize = stream_rate.den;
         file_info.vidInfo.frameRate = (254016000000_i64 * fps_den) / fps_num;
     } else {
+        file_info.vidScale = 24;
+        file_info.vidSampleSize = 1;
         file_info.vidInfo.frameRate = 254016000000_i64 / 24;
     }
 
@@ -192,6 +208,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         file_info.audDuration = (aud_dur_sec * (*audio_codec_par).sample_rate as f64) as i64;
     } else {
         file_info.hasAudio = 0;
+        file_info.audInfo.numChannels = 0;
+        file_info.audInfo.sampleRate = 0.0;
         file_info.audDuration = 0;
     }
 
@@ -207,6 +225,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         audio_channels: file_info.audInfo.numChannels,
         audio_sample_rate: file_info.audInfo.sampleRate,
         frame_rate: file_info.vidInfo.frameRate,
+        vid_scale: file_info.vidScale,
+        vid_sample_size: file_info.vidSampleSize,
         vid_duration: file_info.vidDuration,
         vid_duration_frames: file_info.vidDurationInFrames,
         aud_duration: file_info.audDuration,
