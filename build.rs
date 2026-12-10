@@ -111,7 +111,7 @@ fn ffmpeg_include_dir(vcpkg_dir: &Path, triplet: &str, allow_env_override: bool)
 /// Generate the FFmpeg FFI directly from the installed headers so the bindings
 /// always match the FFmpeg version vcpkg actually built.
 fn generate_ffmpeg_bindings(include_dir: &Path, out_dir: &Path) {
-    let mut builder = bindgen::Builder::default()
+    let builder = bindgen::Builder::default()
         .header_contents("ffmpeg_wrapper.h", FFMPEG_WRAPPER_HEADER)
         .clang_arg(format!("-I{}", include_dir.display()))
         .prepend_enum_name(false)
@@ -120,7 +120,8 @@ fn generate_ffmpeg_bindings(include_dir: &Path, out_dir: &Path) {
     // The bundled clang on Windows does not know where the C runtime headers
     // are; reuse the same MinGW include roots as the Adobe bindings above.
     #[cfg(windows)]
-    {
+    let builder = {
+        let mut builder = builder;
         // clang.exe defaults to the MSVC target even when Rust targets MinGW;
         // that makes MinGW's headers expand __declspec in places clang rejects.
         if matches!(env::var("CARGO_CFG_TARGET_ENV").as_deref(), Ok("gnu")) {
@@ -155,7 +156,8 @@ fn generate_ffmpeg_bindings(include_dir: &Path, out_dir: &Path) {
                 }
             }
         }
-    }
+        builder
+    };
 
     let bindings = builder
         .generate()
