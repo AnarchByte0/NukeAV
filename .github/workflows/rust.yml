@@ -51,9 +51,6 @@ jobs:
     - name: Cache Rust crates
       uses: Swatinem/rust-cache@v2
 
-    - name: Set up MSVC & CMake
-      uses: aseprite/get-ninja@main
-
     - name: Download Adobe Premiere Pro SDK (Windows)
       shell: bash
       env:
