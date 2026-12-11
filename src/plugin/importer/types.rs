@@ -37,6 +37,106 @@ pub struct CacheState {
     pub decoding_in_progress: HashSet<i32>,
 }
 
+/// Still-image codecs a cover-art track is commonly stored as. Matched by
+/// codec *name*: numeric AVCodecID values are renumbered between FFmpeg
+/// major versions. Every codec here already fails the AV1/VP8/VP9 importer
+/// gate, so reclassifying one as cover art can only turn a would-be
+/// rejection into an audio-only import — never hide an importable video.
+fn is_still_image_codec_name(name: &str) -> bool {
+    matches!(
+        name,
+        "mjpeg"
+            | "mjpegb"
+            | "png"
+            | "bmp"
+            | "gif"
+            | "tiff"
+            | "webp"
+            | "jpeg2000"
+            | "ljpeg"
+            | "jpegls"
+            | "qoi"
+            | "jpegxl"
+            | "pcx"
+            | "ppm"
+            | "pgm"
+            | "pbm"
+            | "pam"
+    )
+}
+
+/// Pure attached-picture predicate over plain stream facts (unit-testable
+/// without a demuxer).
+///
+/// Tier 1 is the demuxer's own `AV_DISPOSITION_ATTACHED_PIC` flag. Some
+/// containers (Matroska, for a cover copied out of an Ogg/Opus file) do not
+/// set it: the picture then arrives as a still-image codec track with a
+/// "Cover" comment, a single known frame, or zero duration at an absurd
+/// frame rate (e.g. 30000 fps for one image). Tier 2+3 require a still-image
+/// codec *and* one of those signals, so real VP8/VP9/AV1 streams — and even
+/// moving MJPEG/GIF video — are never reclassified.
+fn attached_picture_like(
+    disposition_attached_pic: bool,
+    codec_name: Option<&str>,
+    comment_has_cover: bool,
+    duration: i64,
+    nb_frames: i64,
+    fps_is_absurd: bool,
+) -> bool {
+    if disposition_attached_pic {
+        return true;
+    }
+    match codec_name {
+        Some(name) if is_still_image_codec_name(name) => {}
+        _ => return false,
+    }
+    comment_has_cover || nb_frames == 1 || (duration <= 0 && fps_is_absurd)
+}
+
+/// Effective frame rate is absurd when it exceeds 1000 fps — the signature
+/// of a single still image stored in a Matroska track clocked at 1/30000.
+fn frame_rate_is_absurd(stream: &AVStream) -> bool {
+    let rate = if stream.avg_frame_rate.num > 0 && stream.avg_frame_rate.den > 0 {
+        stream.avg_frame_rate
+    } else {
+        stream.r_frame_rate
+    };
+    rate.den > 0 && rate.num as i64 > 1000 * rate.den as i64
+}
+
+pub unsafe fn stream_is_attached_picture(stream: *mut AVStream) -> bool {
+    let codecpar = (*stream).codecpar;
+    let codec_name = {
+        let name_ptr = avcodec_get_name((*codecpar).codec_id);
+        if name_ptr.is_null() {
+            None
+        } else {
+            std::ffi::CStr::from_ptr(name_ptr).to_str().ok()
+        }
+    };
+    let comment_has_cover = if (*stream).metadata.is_null() {
+        false
+    } else {
+        // Default dictionary matching is case-insensitive.
+        let key = std::ffi::CString::new("comment").unwrap();
+        let entry = av_dict_get((*stream).metadata, key.as_ptr(), std::ptr::null(), 0);
+        !entry.is_null()
+            && !(*entry).value.is_null()
+            && std::ffi::CStr::from_ptr((*entry).value)
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .contains("cover")
+    };
+    attached_picture_like(
+        ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) != 0,
+        codec_name,
+        comment_has_cover,
+        (*stream).duration,
+        (*stream).nb_frames,
+        frame_rate_is_absurd(&*stream),
+    )
+}
+
 /// Select the video/audio stream for the host's `streamIdx`.
 ///
 /// `streamIdx` is an index within each media type; attached pictures (cover
@@ -49,9 +149,7 @@ pub unsafe fn select_streams(fmt_ctx: *mut AVFormatContext, stream_idx: i32) -> 
         let stream = *(*fmt_ctx).streams.add(i as usize);
         let codecpar = (*stream).codecpar;
         match (*codecpar).codec_type {
-            AVMEDIA_TYPE_VIDEO
-                if ((*stream).disposition as u32 & AV_DISPOSITION_ATTACHED_PIC) == 0 =>
-            {
+            AVMEDIA_TYPE_VIDEO if !stream_is_attached_picture(stream) => {
                 videos.push(i as i32)
             }
             AVMEDIA_TYPE_AUDIO => audios.push(i as i32),
@@ -238,6 +336,92 @@ mod tests {
 
             assert_eq!(select_streams(&mut input, 0), (2, 1));
             assert_eq!(select_streams(&mut input, 1).0, -1);
+        }
+    }
+
+    unsafe fn video_stream(
+        codecpar: &mut AVCodecParameters,
+        codec_id: AVCodecID,
+        duration: i64,
+        nb_frames: i64,
+        fps_num: i32,
+        fps_den: i32,
+    ) -> AVStream {
+        let mut stream = std::mem::zeroed::<AVStream>();
+        codecpar.codec_type = AVMEDIA_TYPE_VIDEO;
+        codecpar.codec_id = codec_id;
+        stream.codecpar = codecpar;
+        stream.duration = duration;
+        stream.nb_frames = nb_frames;
+        stream.avg_frame_rate = AVRational { num: fps_num, den: fps_den };
+        stream
+    }
+
+    unsafe fn audio_stream(codecpar: &mut AVCodecParameters) -> AVStream {
+        let mut stream = std::mem::zeroed::<AVStream>();
+        codecpar.codec_type = AVMEDIA_TYPE_AUDIO;
+        stream.codecpar = codecpar;
+        stream
+    }
+
+    #[test]
+    fn matroska_cover_without_attached_pic_disposition_is_not_video() {
+        unsafe {
+            // Reporter's opus_test.mkv: MJPEG cover (no disposition bit,
+            // zero duration, absurd 30000 fps) + Opus audio + a real VP9.
+            let mut cover_par = std::mem::zeroed::<AVCodecParameters>();
+            let mut cover = video_stream(&mut cover_par, AV_CODEC_ID_MJPEG, 0, 1, 30000, 1);
+            let mut audio_par = std::mem::zeroed::<AVCodecParameters>();
+            let mut audio = audio_stream(&mut audio_par);
+            let mut vp9_par = std::mem::zeroed::<AVCodecParameters>();
+            let mut vp9 = video_stream(&mut vp9_par, AV_CODEC_ID_VP9, 474, 475, 30, 1);
+
+            let mut streams = [
+                &mut cover as *mut AVStream,
+                &mut audio,
+                &mut vp9 as *mut AVStream,
+            ];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+
+            assert_eq!(select_streams(&mut input, 0), (2, 1));
+            assert_eq!(select_streams(&mut input, 1).0, -1);
+
+            // Without the VP9 track the same cover must yield audio-only.
+            let mut streams = [&mut cover as *mut AVStream, &mut audio as *mut AVStream];
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+            assert_eq!(select_streams(&mut input, 0), (-1, 1));
+        }
+    }
+
+    #[test]
+    fn still_image_heuristic_never_hides_real_video_codecs() {
+        // VP9 with degenerate timing must stay video (codec gate).
+        assert!(!attached_picture_like(false, Some("vp9"), true, 0, 1, true));
+        assert!(!attached_picture_like(false, Some("av1"), true, 0, 1, true));
+        // Moving MJPEG video must stay video.
+        assert!(!attached_picture_like(false, Some("mjpeg"), false, 100, 900, false));
+        // Cover signals on a still-image codec are cover art.
+        assert!(attached_picture_like(false, Some("mjpeg"), true, 100, 900, false));
+        assert!(attached_picture_like(false, Some("png"), false, 100, 1, false));
+        assert!(attached_picture_like(false, Some("mjpeg"), false, 0, 0, true));
+        assert!(attached_picture_like(true, Some("vp9"), false, 100, 900, false));
+    }
+
+    #[test]
+    fn moving_mjpeg_stays_video_in_select_streams() {
+        unsafe {
+            let mut par = std::mem::zeroed::<AVCodecParameters>();
+            let mut video = video_stream(&mut par, AV_CODEC_ID_MJPEG, 100, 900, 30, 1);
+            let mut audio_par = std::mem::zeroed::<AVCodecParameters>();
+            let mut audio = audio_stream(&mut audio_par);
+            let mut streams = [&mut video as *mut AVStream, &mut audio as *mut AVStream];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+            assert_eq!(select_streams(&mut input, 0), (0, 1));
         }
     }
 }

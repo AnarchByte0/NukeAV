@@ -170,7 +170,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut quality = 30.0; // sane fallback for QP/CQ modes
                             let mut sample_rate = 48000.0;
                             let mut channels = 2; // stereo
-                            let mut container_choice = 0; // mp4
+                            let mut container_choice = -1; // unknown: infer muxer from the filename extension
                             let mut multiplexer_choice = 0; // MP4
                             let mut bitrate_mode = 0; // default VBR
                             let mut max_bitrate = 12.0;
@@ -254,8 +254,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 get_param_value(export_rec.exporterPluginID, 0, b"NukeAudioCodec\0".as_ptr() as *const c_char, &mut val);
                                 audio_codec_choice = val.value.__bindgen_anon_1.intValue;
 
-                                get_param_value(export_rec.exporterPluginID, 0, b"ADBEVideoContainer\0".as_ptr() as *const c_char, &mut val);
-                                container_choice = val.value.__bindgen_anon_1.intValue;
+                                if get_param_value(export_rec.exporterPluginID, 0, b"ADBEVideoContainer\0".as_ptr() as *const c_char, &mut val) == 0 {
+                                    container_choice = val.value.__bindgen_anon_1.intValue;
+                                }
                                 get_param_value(export_rec.exporterPluginID, 0, b"ADBEExporterMultiplexerDropdown\0".as_ptr() as *const c_char, &mut val);
                                 multiplexer_choice = val.value.__bindgen_anon_1.intValue;
                                 get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoColorSpace\0".as_ptr() as *const c_char, &mut val);
@@ -330,6 +331,24 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                     _ => "aac",
                                 }
                             };
+
+                            // crate::log_debug! is active in release builds
+                            // (the local log_debug above is debug-only), so
+                            // export failures remain diagnosable from the
+                            // reporter's log.
+                            crate::log_debug!(
+                                "Export params: codec={}, size={}x{}, container={}, multiplexer={}, multipass={}, audio_codec={}, sample_rate={}, channels={}, audio_bitrate={}",
+                                codec_choice,
+                                width,
+                                height,
+                                container_choice,
+                                multiplexer_choice,
+                                multipass,
+                                audio_codec,
+                                sample_rate,
+                                channels,
+                                audio_bitrate
+                            );
 
                             let audio_enabled = export_rec.exportAudio != 0;
                             let mut audio_render_id: csSDK_uint32 = 0;
@@ -468,6 +487,13 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         }
                                                         Err(e) => {
                                                             log_debug(&format!("Encoder '{}' failed: {}", candidate, e));
+                                                            crate::log_debug!(
+                                                                "Encoder candidate '{}' failed (pass={}, audio={}): {}",
+                                                                candidate,
+                                                                encoder_pass,
+                                                                enable_audio_this_pass,
+                                                                e
+                                                            );
                                                             encoder_result = Err(e);
                                                         }
                                                     }

@@ -30,6 +30,67 @@ pub struct FFmpegEncoder {
     has_audio: bool,
 }
 
+/// Short name of the output format selected for `fmt_ctx` (e.g. "mp4").
+unsafe fn output_format_name(fmt_ctx: *mut AVFormatContext) -> String {
+    if fmt_ctx.is_null() || (*fmt_ctx).oformat.is_null() {
+        return "unknown".to_string();
+    }
+    let name_ptr = (*(*fmt_ctx).oformat).name;
+    if name_ptr.is_null() {
+        "unknown".to_string()
+    } else {
+        std::ffi::CStr::from_ptr(name_ptr).to_string_lossy().into_owned()
+    }
+}
+
+/// Reject codec/container combinations the muxer would only refuse later at
+/// `avformat_write_header` with a bare `-22` (e.g. AAC in WebM, VP9 in
+/// QuickTime). `avformat_query_codec` covers missing codec tags, but movenc
+/// additionally bans VP8/VP9 video and Opus audio outside MP4 mode even
+/// though tags exist, so those are checked explicitly.
+unsafe fn check_codec_supported_in_output(
+    fmt_ctx: *mut AVFormatContext,
+    codec: *const AVCodec,
+    codec_name: &str,
+    is_audio: bool,
+) -> Result<(), String> {
+    let oformat_name = output_format_name(fmt_ctx);
+    let codec_id = (*codec).id;
+    let kind = if is_audio { "Audio" } else { "Video" };
+    if oformat_name == "mov" {
+        // movenc only accepts these in MP4 mode (VP8 in no movenc mode at
+        // all, hence the different suggestion).
+        let suggestion = if is_audio {
+            if codec_id == AV_CODEC_ID_OPUS {
+                Some("MP4, WebM or Matroska")
+            } else {
+                None
+            }
+        } else if codec_id == AV_CODEC_ID_VP9 || codec_id == AV_CODEC_ID_AV1 {
+            Some("MP4, WebM or Matroska")
+        } else if codec_id == AV_CODEC_ID_VP8 {
+            Some("WebM or Matroska")
+        } else {
+            None
+        };
+        if let Some(suggestion) = suggestion {
+            return Err(format!(
+                "{} codec '{}' is not supported in the QuickTime (.mov) container; use {} instead",
+                kind, codec_name, suggestion
+            ));
+        }
+    }
+    // 1 = supported, 0 = cannot store, <0 = information not available
+    // (only reject on the definitive 0).
+    if avformat_query_codec((*fmt_ctx).oformat, codec_id, FF_COMPLIANCE_EXPERIMENTAL) == 0 {
+        return Err(format!(
+            "{} codec '{}' is not supported in the '{}' container",
+            kind, codec_name, oformat_name
+        ));
+    }
+    Ok(())
+}
+
 impl FFmpegEncoder {
     pub unsafe fn new(
         output_path: &str,
@@ -75,8 +136,37 @@ impl FFmpegEncoder {
             return Err(format!("Invalid frame rate {}/{}", fps_num, fps_den));
         }
 
+        // The Premiere "File Extension" dropdown (container_choice) is
+        // authoritative for the muxer; the filename extension is only a
+        // fallback (e.g. when the container parameter could not be read).
+        // Matching the muxer to the dropdown also keeps the movflags below
+        // consistent with the actual container.
+        let c_format_name: Option<CString> = match container_choice {
+            0 => Some(CString::new("matroska").unwrap()),
+            1..=3 => Some(CString::new("mp4").unwrap()),
+            4..=6 => Some(CString::new("mov").unwrap()),
+            7 => Some(CString::new("webm").unwrap()),
+            _ => None,
+        };
         let mut fmt_ctx: *mut AVFormatContext = ptr::null_mut();
-        if avformat_alloc_output_context2(&mut fmt_ctx, ptr::null_mut(), ptr::null(), c_output_path.as_ptr()) < 0 {
+        let alloc = |fmt_ctx: &mut *mut AVFormatContext, format_name: *const std::os::raw::c_char| {
+            avformat_alloc_output_context2(fmt_ctx, ptr::null_mut(), format_name, c_output_path.as_ptr())
+        };
+        let mut alloc_res = alloc(
+            &mut fmt_ctx,
+            c_format_name
+                .as_ref()
+                .map(|name| name.as_ptr())
+                .unwrap_or(ptr::null()),
+        );
+        if (alloc_res < 0 || fmt_ctx.is_null()) && c_format_name.is_some() {
+            if !fmt_ctx.is_null() {
+                avformat_free_context(fmt_ctx);
+                fmt_ctx = ptr::null_mut();
+            }
+            alloc_res = alloc(&mut fmt_ctx, ptr::null());
+        }
+        if alloc_res < 0 || fmt_ctx.is_null() {
             return Err("Failed to allocate output context".into());
         }
 
@@ -85,6 +175,11 @@ impl FFmpegEncoder {
         if codec.is_null() {
             avformat_free_context(fmt_ctx);
             return Err(format!("Codec '{}' not found", vcodec_name));
+        }
+
+        if let Err(e) = check_codec_supported_in_output(fmt_ctx, codec, vcodec_name, false) {
+            avformat_free_context(fmt_ctx);
+            return Err(e);
         }
 
         let stream = avformat_new_stream(fmt_ctx, codec);
@@ -507,6 +602,14 @@ impl FFmpegEncoder {
                 return Err(format!("Audio codec '{}' not found", audio_codec_name));
             }
 
+            if let Err(e) =
+                check_codec_supported_in_output(fmt_ctx, audio_codec, audio_codec_name, true)
+            {
+                avcodec_free_context(&mut codec_ctx as *mut _);
+                avformat_free_context(fmt_ctx);
+                return Err(e);
+            }
+
             audio_stream = avformat_new_stream(fmt_ctx, audio_codec);
             if audio_stream.is_null() {
                 avcodec_free_context(&mut codec_ctx as *mut _);
@@ -535,6 +638,7 @@ impl FFmpegEncoder {
                 &mut sample_fmt_count,
             ) >= 0
                 && !sample_fmt_list.is_null()
+                && sample_fmt_count > 0
             {
                 let formats = sample_fmt_list as *const AVSampleFormat;
                 let mut found_fltp = false;
@@ -560,6 +664,7 @@ impl FFmpegEncoder {
                 &mut rate_count,
             ) >= 0
                 && !rate_list.is_null()
+                && rate_count > 0
             {
                 let rates = rate_list as *const i32;
                 let mut best_rate = 0;
@@ -641,17 +746,45 @@ impl FFmpegEncoder {
             audio_out_channels = (*audio_codec_ctx).ch_layout.nb_channels;
             (*audio_codec_ctx).bit_rate = audio_bitrate as i64;
 
+            if audio_out_channels <= 0
+                || av_channel_layout_check(&(*audio_codec_ctx).ch_layout) == 0
+            {
+                avcodec_free_context(&mut audio_codec_ctx as *mut _);
+                avcodec_free_context(&mut codec_ctx as *mut _);
+                avformat_free_context(fmt_ctx);
+                return Err(format!(
+                    "Failed to negotiate audio channel layout for codec '{}' ({} input channels)",
+                    audio_codec_name, channels
+                ));
+            }
+
             if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_GLOBALHEADER) != 0 {
                 (*audio_codec_ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
             }
 
-            let mut err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
-            if err == AVERROR_EXPERIMENTAL {
-                // The native Opus encoder is flagged experimental unless the
-                // caller opts in.
+            // Opt in to experimental codecs *before* the first open. The
+            // native Opus encoder is flagged experimental; retrying after a
+            // failed open does not work because FFmpeg's failure path
+            // uninitializes the channel layout (nb_channels becomes 0), so
+            // the second open fails with EINVAL regardless of the other
+            // (preserved) fields.
+            if ((*audio_codec).capabilities as u32 & AV_CODEC_CAP_EXPERIMENTAL) != 0 {
                 (*audio_codec_ctx).strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
-                err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
             }
+
+            crate::log_debug!(
+                "Audio encoder '{}' into '{}': {}ch/{}Hz -> {}ch/{}Hz sample_fmt={} bitrate={}",
+                audio_codec_name,
+                output_format_name(fmt_ctx),
+                channels,
+                sample_rate,
+                audio_out_channels,
+                target_sample_rate,
+                sample_fmt,
+                audio_bitrate
+            );
+
+            let err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
             if err < 0 {
                 let mut errbuf = [0i8; 256];
                 av_strerror(err, errbuf.as_mut_ptr(), errbuf.len());
@@ -659,7 +792,10 @@ impl FFmpegEncoder {
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
                 avcodec_free_context(&mut codec_ctx as *mut _);
                 avformat_free_context(fmt_ctx);
-                return Err(format!("Failed to open audio codec: {} ({})", err_str, err));
+                return Err(format!(
+                    "Failed to open audio codec '{}': {} ({})",
+                    audio_codec_name, err_str, err
+                ));
             }
 
             if avcodec_parameters_from_context((*audio_stream).codecpar, audio_codec_ctx) < 0 {
@@ -770,10 +906,14 @@ impl FFmpegEncoder {
 
         (*stream).time_base = (*codec_ctx).time_base;
         (*stream).sample_aspect_ratio = (*codec_ctx).sample_aspect_ratio;
+        if audio_enabled && !audio_stream.is_null() && !audio_codec_ctx.is_null() {
+            (*audio_stream).time_base = (*audio_codec_ctx).time_base;
+        }
         let write_header_res = avformat_write_header(fmt_ctx, &mut muxer_opts);
         av_dict_free(&mut muxer_opts);
 
         if write_header_res < 0 {
+            let oformat_name = output_format_name(fmt_ctx);
             if audio_enabled {
                 av_frame_free(&mut audio_frame as *mut _);
                 if !swr_ctx.is_null() {
@@ -786,7 +926,15 @@ impl FFmpegEncoder {
                 avio_closep(&mut (*fmt_ctx).pb);
             }
             avformat_free_context(fmt_ctx);
-            return Err(format!("Failed to write header ({})", write_header_res));
+            let mut errbuf = [0i8; 256];
+            av_strerror(write_header_res, errbuf.as_mut_ptr(), errbuf.len());
+            let err_str = unsafe { std::ffi::CStr::from_ptr(errbuf.as_ptr()) }.to_string_lossy().into_owned();
+            return Err(format!(
+                "Failed to write header of '{}' container: {} ({})",
+                oformat_name,
+                err_str,
+                write_header_res
+            ));
         }
 
         let src_fmt = if colorspace == 1 || colorspace == 2 {
