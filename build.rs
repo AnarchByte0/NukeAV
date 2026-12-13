@@ -122,10 +122,10 @@ fn bootstrap_vcpkg(vcpkg_dir: &Path, target_os: &str) -> bool {
 /// on codec names.
 fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
     let mut lib_dirs: Vec<PathBuf> = Vec::new();
-    if let Ok(inc) = env::var("FFMPEG_INCLUDE_DIR") {
-        if let Some(parent) = Path::new(&inc).parent() {
-            lib_dirs.push(parent.join("lib"));
-        }
+    if let Ok(inc) = env::var("FFMPEG_INCLUDE_DIR")
+        && let Some(parent) = Path::new(&inc).parent()
+    {
+        lib_dirs.push(parent.join("lib"));
     }
     lib_dirs.push(vcpkg_dir.join("installed").join(triplet).join("lib"));
 
@@ -158,33 +158,34 @@ fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
             in_extern = false;
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("pub const AV_CODEC_ID_") {
-            if let Some(eq) = rest.find('=') {
-                let codec = rest[..eq].split(':').next().unwrap_or("").trim().to_ascii_lowercase();
-                let value: i32 = rest[eq + 1..]
-                    .trim()
-                    .trim_end_matches(';')
-                    .trim()
-                    .parse()
-                    .unwrap_or(-1);
-                if value >= 0 && !codec_ids.iter().any(|(v, _)| *v == value) {
-                    codec_ids.push((value, codec));
-                }
+        if let Some(rest) = trimmed.strip_prefix("pub const AV_CODEC_ID_")
+            && let Some(eq) = rest.find('=')
+        {
+            let codec = rest[..eq].split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+            let value: i32 = rest[eq + 1..]
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .parse()
+                .unwrap_or(-1);
+            if value >= 0 && !codec_ids.iter().any(|(v, _)| *v == value) {
+                codec_ids.push((value, codec));
             }
             continue;
         }
-        if in_extern && let Some(rest) = trimmed.strip_prefix("pub fn ") {
-            if let Some(paren) = rest.find('(') {
-                let name = rest[..paren].trim().to_string();
-                // Only FFmpeg symbols: the bindings also contain CRT/libc
-                // declarations pulled in via system headers, which must
-                // keep resolving to the real CRT.
-                let is_ffmpeg = name.starts_with("av")
-                    || name.starts_with("sws_")
-                    || name.starts_with("swr_");
-                if is_ffmpeg && !name.is_empty() && !names.contains(&name) {
-                    names.push(name);
-                }
+        if in_extern
+            && let Some(rest) = trimmed.strip_prefix("pub fn ")
+            && let Some(paren) = rest.find('(')
+        {
+            let name = rest[..paren].trim().to_string();
+            // Only FFmpeg symbols: the bindings also contain CRT/libc
+            // declarations pulled in via system headers, which must
+            // keep resolving to the real CRT.
+            let is_ffmpeg = name.starts_with("av")
+                || name.starts_with("sws_")
+                || name.starts_with("swr_");
+            if is_ffmpeg && !name.is_empty() && !names.contains(&name) {
+                names.push(name);
             }
         }
     }
