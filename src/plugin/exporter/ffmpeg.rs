@@ -1,6 +1,54 @@
 use crate::ffmpeg_ffi::*;
 use std::ffi::{c_void, CString};
+use std::os::raw::{c_char, c_int};
 use std::ptr;
+use std::sync::Once;
+
+static FFMPEG_LOG_ONCE: Once = Once::new();
+
+/// Forward FFmpeg warnings/errors (level <= AV_LOG_WARNING) into the plugin
+/// log. Without this, movenc/encoder warnings are discarded inside Premiere,
+/// which is how the fragmented-MP4 export failures went unnoticed.
+unsafe extern "C" fn ffmpeg_log_callback(
+    ptr: *mut c_void,
+    level: c_int,
+    fmt: *const c_char,
+    vl: va_list,
+) {
+    if level > AV_LOG_WARNING as c_int {
+        return;
+    }
+    use std::sync::atomic::{AtomicI32, Ordering};
+    static PRINT_PREFIX: AtomicI32 = AtomicI32::new(1);
+    let mut buf = [0u8; 2048];
+    let mut print_prefix = PRINT_PREFIX.load(Ordering::Relaxed);
+    let n = av_log_format_line2(
+        ptr,
+        level,
+        fmt,
+        vl,
+        buf.as_mut_ptr() as *mut c_char,
+        buf.len() as c_int,
+        &mut print_prefix,
+    );
+    PRINT_PREFIX.store(print_prefix, Ordering::Relaxed);
+    if n < 0 {
+        return;
+    }
+    let msg = std::ffi::CStr::from_ptr(buf.as_ptr() as *const c_char)
+        .to_string_lossy()
+        .trim()
+        .to_string();
+    if !msg.is_empty() {
+        crate::log_debug!("[ffmpeg] {}", msg);
+    }
+}
+
+fn install_ffmpeg_log_callback() {
+    FFMPEG_LOG_ONCE.call_once(|| unsafe {
+        av_log_set_callback(Some(ffmpeg_log_callback));
+    });
+}
 
 pub struct FFmpegEncoder {
     fmt_ctx: *mut AVFormatContext,
@@ -136,17 +184,28 @@ impl FFmpegEncoder {
             return Err(format!("Invalid frame rate {}/{}", fps_num, fps_den));
         }
 
+        install_ffmpeg_log_callback();
+
+        // First pass of a two-pass encode is pure analysis (statistics
+        // only): discard its packets through the null muxer instead of
+        // writing a throwaway file to the final output path.
+        let analyzing_pass = pass == 1;
+
         // The Premiere "File Extension" dropdown (container_choice) is
         // authoritative for the muxer; the filename extension is only a
         // fallback (e.g. when the container parameter could not be read).
         // Matching the muxer to the dropdown also keeps the movflags below
         // consistent with the actual container.
-        let c_format_name: Option<CString> = match container_choice {
-            0 => Some(CString::new("matroska").unwrap()),
-            1..=3 => Some(CString::new("mp4").unwrap()),
-            4..=6 => Some(CString::new("mov").unwrap()),
-            7 => Some(CString::new("webm").unwrap()),
-            _ => None,
+        let c_format_name: Option<CString> = if analyzing_pass {
+            Some(CString::new("null").unwrap())
+        } else {
+            match container_choice {
+                0 => Some(CString::new("matroska").unwrap()),
+                1..=3 => Some(CString::new("mp4").unwrap()),
+                4..=6 => Some(CString::new("mov").unwrap()),
+                7 => Some(CString::new("webm").unwrap()),
+                _ => None,
+            }
         };
         let mut fmt_ctx: *mut AVFormatContext = ptr::null_mut();
         let alloc = |fmt_ctx: &mut *mut AVFormatContext, format_name: *const std::os::raw::c_char| {
@@ -177,7 +236,9 @@ impl FFmpegEncoder {
             return Err(format!("Codec '{}' not found", vcodec_name));
         }
 
-        if let Err(e) = check_codec_supported_in_output(fmt_ctx, codec, vcodec_name, false) {
+        if !analyzing_pass
+            && let Err(e) = check_codec_supported_in_output(fmt_ctx, codec, vcodec_name, false)
+        {
             avformat_free_context(fmt_ctx);
             return Err(e);
         }
@@ -602,8 +663,9 @@ impl FFmpegEncoder {
                 return Err(format!("Audio codec '{}' not found", audio_codec_name));
             }
 
-            if let Err(e) =
-                check_codec_supported_in_output(fmt_ctx, audio_codec, audio_codec_name, true)
+            if !analyzing_pass
+                && let Err(e) =
+                    check_codec_supported_in_output(fmt_ctx, audio_codec, audio_codec_name, true)
             {
                 avcodec_free_context(&mut codec_ctx as *mut _);
                 avformat_free_context(fmt_ctx);
@@ -887,20 +949,26 @@ impl FFmpegEncoder {
         // 4 -> QuickTime (.mov) (Regular, faststart)
         // 5 -> Hybrid MOV (.mov) (Fragmented empty_moov)
         // 6 -> Fragmented MOV (.mov)
-        if container_choice == 2 || container_choice == 3 {
-            // Hybrid/Fragmented MP4
+        // Fragmented choices get delay_moov: with empty_moov alone movenc
+        // freezes the moov (av1C/vpcc + edit list) at header time, before
+        // software encoders have produced any extradata; delay_moov writes
+        // it at the first fragment flush instead. Choice 2/5 ("Hybrid")
+        // additionally sets hybrid_fragmented, which rewrites a complete
+        // moov (with sample tables) at trailer time and hides the fragments
+        // inside mdat, so non-fragment-aware players can open the file.
+        let movflags: Option<&str> = if analyzing_pass {
+            None
+        } else {
+            match container_choice {
+                2 | 5 => Some("hybrid_fragmented+empty_moov+default_base_moof+frag_keyframe+delay_moov"),
+                3 | 6 => Some("empty_moov+default_base_moof+frag_keyframe+delay_moov"),
+                1 | 4 => Some("faststart"),
+                _ => None,
+            }
+        };
+        if let Some(flags) = movflags {
             let opt_key = CString::new("movflags").unwrap();
-            let opt_val = CString::new("empty_moov+default_base_moof+frag_keyframe").unwrap();
-            av_dict_set(&mut muxer_opts, opt_key.as_ptr(), opt_val.as_ptr(), 0);
-        } else if container_choice == 5 || container_choice == 6 {
-            // Hybrid/Fragmented MOV
-            let opt_key = CString::new("movflags").unwrap();
-            let opt_val = CString::new("empty_moov+default_base_moof+frag_keyframe").unwrap();
-            av_dict_set(&mut muxer_opts, opt_key.as_ptr(), opt_val.as_ptr(), 0);
-        } else if container_choice == 1 || container_choice == 4 {
-            // Regular MP4/MOV with faststart
-            let opt_key = CString::new("movflags").unwrap();
-            let opt_val = CString::new("faststart").unwrap();
+            let opt_val = CString::new(flags).unwrap();
             av_dict_set(&mut muxer_opts, opt_key.as_ptr(), opt_val.as_ptr(), 0);
         }
 
@@ -1100,6 +1168,9 @@ impl FFmpegEncoder {
             }
 
             while avcodec_receive_packet(self.codec_ctx, self.pkt) == 0 {
+                if (*self.pkt).duration <= 0 {
+                    (*self.pkt).duration = 1;
+                }
                 av_packet_rescale_ts(self.pkt, (*self.codec_ctx).time_base, (*self.stream).time_base);
                 (*self.pkt).stream_index = (*self.stream).index;
                 if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
@@ -1126,6 +1197,9 @@ impl FFmpegEncoder {
                     }
 
                     while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
+                        if (*self.pkt).duration <= 0 {
+                            (*self.pkt).duration = self.audio_frame_size as i64;
+                        }
                         av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
                         (*self.pkt).stream_index = (*self.audio_stream).index;
                         if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
@@ -1278,6 +1352,9 @@ impl FFmpegEncoder {
         if !self.codec_ctx.is_null() {
             avcodec_send_frame(self.codec_ctx, ptr::null());
             while avcodec_receive_packet(self.codec_ctx, self.pkt) == 0 {
+                if (*self.pkt).duration <= 0 {
+                    (*self.pkt).duration = 1;
+                }
                 av_packet_rescale_ts(self.pkt, (*self.codec_ctx).time_base, (*self.stream).time_base);
                 (*self.pkt).stream_index = (*self.stream).index;
                 if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
@@ -1314,6 +1391,9 @@ impl FFmpegEncoder {
 
                 if avcodec_send_frame(self.audio_codec_ctx, self.audio_frame) == 0 {
                     while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
+                        if (*self.pkt).duration <= 0 {
+                            (*self.pkt).duration = self.audio_frame_size as i64;
+                        }
                         av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
                         (*self.pkt).stream_index = (*self.audio_stream).index;
                         if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
@@ -1328,6 +1408,9 @@ impl FFmpegEncoder {
 
             avcodec_send_frame(self.audio_codec_ctx, ptr::null());
             while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
+                if (*self.pkt).duration <= 0 {
+                    (*self.pkt).duration = self.audio_frame_size as i64;
+                }
                 av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
                 (*self.pkt).stream_index = (*self.audio_stream).index;
                 if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
