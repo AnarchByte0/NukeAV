@@ -550,12 +550,16 @@ fn main() {
         .join("include/libavcodec/avcodec.h")
         .exists();
 
-    // A partial cache restore may leave a vcpkg directory without .git;
-    // drop it so the clone branch below can recreate it cleanly.
+    // A partial cache restore may leave only a skeleton vcpkg directory
+    // (no .git and/or no ports tree); drop it so the clone branch below
+    // can recreate it cleanly instead of failing mid-install.
+    let portfile_present = vcpkg_dir
+        .join("ports/ffmpeg/portfile.cmake")
+        .exists();
     if !skip_ffmpeg_build
-        && !ffmpeg_headers_present
         && vcpkg_dir.exists()
-        && !vcpkg_dir.join(".git").exists()
+        && (!portfile_present
+            || (!ffmpeg_headers_present && !vcpkg_dir.join(".git").exists()))
     {
         let _ = fs::remove_dir_all(&vcpkg_dir);
     }

@@ -12,9 +12,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   MACOSX_DEPLOYMENT_TARGET: "11.0"
-  # Keep vcpkg where the CI cache step expects it (target/vcpkg). Without
-  # this, build.rs clones into OUT_DIR/vcpkg and the cache never hits.
-  VCPKG_ROOT: ${{ github.workspace }}/target/vcpkg
+  # Keep vcpkg outside target/: Swatinem rust-cache captures target/ and
+  # resurrects stale/incomplete vcpkg trees on cache miss. Without the
+  # env override, build.rs clones into OUT_DIR/vcpkg and the cache below
+  # would never hit.
+  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
   SKIP_FFMPEG_UPDATE: "1"
   # Bump when you want to rebuild FFmpeg from scratch (v3 = FFmpeg 9.1)
@@ -36,7 +38,7 @@ jobs:
       uses: actions/cache@v5
       with:
         path: |
-          target/vcpkg
+          vcpkg
         key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
@@ -109,7 +111,7 @@ jobs:
       uses: actions/cache@v5
       with:
         path: |
-          target/vcpkg
+          vcpkg
         key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
