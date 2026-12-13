@@ -131,10 +131,10 @@ pub fn get_dynamic_cache_size() -> usize {
             let mut mem: u64 = 0;
             let mut len = std::mem::size_of::<u64>();
             unsafe {
-                if let Ok(name) = std::ffi::CString::new("hw.memsize") {
-                    if libc::sysctlbyname(name.as_ptr(), &mut mem as *mut u64 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0 {
-                        total_gb = mem / (1024 * 1024 * 1024);
-                    }
+                if let Ok(name) = std::ffi::CString::new("hw.memsize")
+                    && libc::sysctlbyname(name.as_ptr(), &mut mem as *mut u64 as *mut _, &mut len, std::ptr::null_mut(), 0) == 0
+                {
+                    total_gb = mem / (1024 * 1024 * 1024);
                 }
             }
         }

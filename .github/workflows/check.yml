@@ -34,7 +34,7 @@ jobs:
         mkdir -p sdk
         if [ -n "$ADOBE_SDK_URL" ]; then
           curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
-          tar -tf sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
+          7z t sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Windows.zip"
         else
           if [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Windows.zip" ]; then
@@ -82,7 +82,7 @@ jobs:
         mkdir -p sdk
         if [ -n "$ADOBE_SDK_URL" ]; then
           curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
-          tar -tf sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
+          unzip -tq sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Mac.zip"
         else
           if [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Mac.zip" ] && [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Windows.zip" ]; then

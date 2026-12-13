@@ -62,7 +62,7 @@ jobs:
         if [ -n "$ADOBE_SDK_URL" ]; then
           echo "Downloading Adobe SDK from secrets..."
           curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
-          tar -tf sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
+          7z t sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Windows.zip"
         else
           echo "No ADOBE_SDK_URL secret provided. Checking if SDK zip is cached or present..."
@@ -142,7 +142,7 @@ jobs:
         if [ -n "$ADOBE_SDK_URL" ]; then
           echo "Downloading Adobe SDK from secrets..."
           curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
-          tar -tf sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
+          unzip -tq sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Mac.zip"
         else
           echo "No ADOBE_SDK_URL secret provided. Checking if cached SDK is present..."
