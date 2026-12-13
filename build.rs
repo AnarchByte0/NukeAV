@@ -34,11 +34,47 @@ fn checkout_vcpkg_commit(vcpkg_dir: &Path) -> bool {
         return true;
     }
 
-    // Make sure the pinned object exists locally before detaching.
-    let _ = Command::new("git")
-        .args(["fetch", "origin", &commit])
-        .current_dir(vcpkg_dir)
-        .status();
+    // Make sure the pinned object exists locally before detaching. A
+    // direct SHA fetch can fail with "not our ref" on shallow or
+    // single-branch clones restored from CI caches, so fall back to
+    // unshallowing and fetching all refs.
+    let has_commit = |dir: &Path, commit: &str| {
+        Command::new("git")
+            .args(["cat-file", "-e", &format!("{commit}^{{commit}}")])
+            .current_dir(dir)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    if !has_commit(vcpkg_dir, &commit) {
+        let _ = Command::new("git")
+            .args(["fetch", "origin", &commit])
+            .current_dir(vcpkg_dir)
+            .status();
+        if !has_commit(vcpkg_dir, &commit) {
+            let is_shallow = Command::new("git")
+                .args(["rev-parse", "--is-shallow-repository"])
+                .current_dir(vcpkg_dir)
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "true")
+                .unwrap_or(false);
+            if is_shallow {
+                let _ = Command::new("git")
+                    .args(["fetch", "--unshallow", "origin"])
+                    .current_dir(vcpkg_dir)
+                    .status();
+            }
+            let _ = Command::new("git")
+                .args(["fetch", "origin"])
+                .current_dir(vcpkg_dir)
+                .status();
+        }
+    }
+    if !has_commit(vcpkg_dir, &commit) {
+        return false;
+    }
 
     let status = Command::new("git")
         .args(["checkout", "--detach", &commit])
@@ -575,7 +611,9 @@ fn main() {
 
         let checkout_status = checkout_vcpkg_commit(&vcpkg_dir);
 
-        if checkout_status {
+        // Even if the pinned checkout failed, a tree without installed
+        // headers must still go through install or the build cannot proceed.
+        if checkout_status || !ffmpeg_headers_present {
             hack_portfile(&vcpkg_dir);
 
             let vcpkg_binary = if target_os == "windows" {
