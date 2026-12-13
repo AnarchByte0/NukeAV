@@ -48,6 +48,35 @@ fn checkout_vcpkg_commit(vcpkg_dir: &Path) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
+fn bootstrap_vcpkg(vcpkg_dir: &Path, target_os: &str) -> bool {
+    let status = if target_os == "windows" {
+        Command::new("cmd")
+            .args(["/C", "bootstrap-vcpkg.bat"])
+            .current_dir(vcpkg_dir)
+            .status()
+    } else if target_os == "macos" {
+        // macOS: try sh first (bootstrap-vcpkg.sh), fall back to bash if needed
+        match Command::new("sh")
+            .arg("bootstrap-vcpkg.sh")
+            .current_dir(vcpkg_dir)
+            .status()
+        {
+            Ok(sh_status) if sh_status.success() => Ok(sh_status),
+            _ => Command::new("bash")
+                .arg("bootstrap-vcpkg.sh")
+                .current_dir(vcpkg_dir)
+                .status(),
+        }
+    } else {
+        // Linux - use sh
+        Command::new("sh")
+            .arg("bootstrap-vcpkg.sh")
+            .current_dir(vcpkg_dir)
+            .status()
+    };
+    matches!(status, Ok(s) if s.success())
+}
+
 fn hack_portfile(vcpkg_dir: &Path) {
     let portfile = vcpkg_dir.join("ports").join("ffmpeg").join("portfile.cmake");
     
@@ -476,6 +505,25 @@ fn main() {
 
     let skip_ffmpeg_build = env_flag("SKIP_FFMPEG_BUILD");
 
+    // A restored CI cache can leave a vcpkg tree whose installed FFmpeg
+    // headers are missing; directory existence alone is not proof of a
+    // usable install, so gate the skip-update path on the actual header.
+    let ffmpeg_headers_present = vcpkg_dir
+        .join("installed")
+        .join(triplet)
+        .join("include/libavcodec/avcodec.h")
+        .exists();
+
+    // A partial cache restore may leave a vcpkg directory without .git;
+    // drop it so the clone branch below can recreate it cleanly.
+    if !skip_ffmpeg_build
+        && !ffmpeg_headers_present
+        && vcpkg_dir.exists()
+        && !vcpkg_dir.join(".git").exists()
+    {
+        let _ = fs::remove_dir_all(&vcpkg_dir);
+    }
+
     if skip_ffmpeg_build {
         eprintln!("SKIP_FFMPEG_BUILD is set. Skipping vcpkg compilation.");
     } else if !vcpkg_dir.exists() {
@@ -492,34 +540,7 @@ fn main() {
             panic!("Failed to check out pinned vcpkg commit {}", VCPKG_PINNED_COMMIT);
         }
 
-        let bootstrap_status = if target_os == "windows" {
-            Command::new("cmd")
-                .args(["/C", "bootstrap-vcpkg.bat"])
-                .current_dir(&vcpkg_dir)
-                .status().unwrap()
-        } else if target_os == "macos" {
-            // macOS: try sh first (bootstrap-vcpkg.sh), fall back to bash if needed
-            let sh_status = Command::new("sh")
-                .arg("bootstrap-vcpkg.sh")
-                .current_dir(&vcpkg_dir)
-                .status().unwrap();
-            if sh_status.success() {
-                sh_status
-            } else {
-                // Fall back to bash on macOS
-                Command::new("bash")
-                    .arg("bootstrap-vcpkg.sh")
-                    .current_dir(&vcpkg_dir)
-                    .status().unwrap()
-            }
-        } else {
-            // Linux - use sh
-            Command::new("sh")
-                .arg("bootstrap-vcpkg.sh")
-                .current_dir(&vcpkg_dir)
-                .status().unwrap()
-        };
-        if !bootstrap_status.success() { panic!("Failed to bootstrap vcpkg"); }
+        if !bootstrap_vcpkg(&vcpkg_dir, &target_os) { panic!("Failed to bootstrap vcpkg"); }
 
         hack_portfile(&vcpkg_dir);
 
@@ -541,8 +562,10 @@ fn main() {
         if !status.success() {
             panic!("Failed to install ffmpeg via vcpkg");
         }
-    } else if !env_flag("SKIP_FFMPEG_UPDATE") {
+    } else if !ffmpeg_headers_present || !env_flag("SKIP_FFMPEG_UPDATE") {
         // --- PINNED VCPKG UPDATE ---
+        // Also taken when a cached vcpkg tree has no installed FFmpeg
+        // headers (partial cache restore), even if updates are skipped.
         eprintln!("Checking out pinned vcpkg commit for FFmpeg...");
         
         let _ = Command::new("git")
@@ -560,6 +583,10 @@ fn main() {
             } else {
                 vcpkg_dir.join("vcpkg")
             };
+
+            if !vcpkg_binary.exists() && !bootstrap_vcpkg(&vcpkg_dir, &target_os) {
+                println!("cargo:warning=Could not bootstrap vcpkg; checking the existing installation.");
+            }
 
             let status = run_command_streaming(
                 &vcpkg_binary,

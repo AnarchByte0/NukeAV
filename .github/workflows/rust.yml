@@ -37,7 +37,6 @@ jobs:
       with:
         path: |
           target/vcpkg
-          target/release/build
         key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
@@ -111,7 +110,6 @@ jobs:
       with:
         path: |
           target/vcpkg
-          target/release/build
         key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
