@@ -113,6 +113,105 @@ fn bootstrap_vcpkg(vcpkg_dir: &Path, target_os: &str) -> bool {
     matches!(status, Ok(s) if s.success())
 }
 
+/// With SKIP_FFMPEG_BUILD=1 there are no real FFmpeg libraries to link,
+/// so `cargo test` fails at link time with dozens of unresolved symbols.
+/// Link real libs when a vcpkg/FFMPEG_INCLUDE_DIR layout provides them;
+/// otherwise compile generated C stubs for every FFmpeg binding function
+/// (test-only: pure-logic tests must still link and run). `avcodec_get_name`
+/// gets a generated id->name table because stream-selection tests depend
+/// on codec names.
+fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
+    let mut lib_dirs: Vec<PathBuf> = Vec::new();
+    if let Ok(inc) = env::var("FFMPEG_INCLUDE_DIR") {
+        if let Some(parent) = Path::new(&inc).parent() {
+            lib_dirs.push(parent.join("lib"));
+        }
+    }
+    lib_dirs.push(vcpkg_dir.join("installed").join(triplet).join("lib"));
+
+    for dir in &lib_dirs {
+        let mut linked_any = false;
+        for name in ["avcodec", "avformat", "avutil", "swscale", "swresample"] {
+            if dir.join(format!("{name}.lib")).exists() || dir.join(format!("lib{name}.a")).exists() {
+                println!("cargo:rustc-link-search=native={}", dir.display());
+                println!("cargo:rustc-link-lib={name}");
+                linked_any = true;
+            }
+        }
+        if linked_any {
+            return;
+        }
+    }
+
+    let bindings_path = out_dir.join("ffmpeg_bindings.rs");
+    let Ok(bindings) = fs::read_to_string(&bindings_path) else { return };
+    let mut names: Vec<String> = Vec::new();
+    let mut codec_ids: Vec<(i32, String)> = Vec::new();
+    let mut in_extern = false;
+    for line in bindings.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("unsafe extern \"C\" {") {
+            in_extern = true;
+            continue;
+        }
+        if in_extern && trimmed == "}" {
+            in_extern = false;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("pub const AV_CODEC_ID_") {
+            if let Some(eq) = rest.find('=') {
+                let codec = rest[..eq].split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+                let value: i32 = rest[eq + 1..]
+                    .trim()
+                    .trim_end_matches(';')
+                    .trim()
+                    .parse()
+                    .unwrap_or(-1);
+                if value >= 0 && !codec_ids.iter().any(|(v, _)| *v == value) {
+                    codec_ids.push((value, codec));
+                }
+            }
+            continue;
+        }
+        if in_extern && let Some(rest) = trimmed.strip_prefix("pub fn ") {
+            if let Some(paren) = rest.find('(') {
+                let name = rest[..paren].trim().to_string();
+                // Only FFmpeg symbols: the bindings also contain CRT/libc
+                // declarations pulled in via system headers, which must
+                // keep resolving to the real CRT.
+                let is_ffmpeg = name.starts_with("av")
+                    || name.starts_with("sws_")
+                    || name.starts_with("swr_");
+                if is_ffmpeg && !name.is_empty() && !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    if names.is_empty() {
+        return;
+    }
+    let mut src = String::from("#include <stddef.h>\n");
+    for (value, codec) in &codec_ids {
+        src.push_str(&format!("static const char codec_name_{value}[] = \"{codec}\";\n"));
+    }
+    for name in &names {
+        if name == "avcodec_get_name" {
+            src.push_str("const char *avcodec_get_name(int id) {\n    switch (id) {\n");
+            for (value, _) in &codec_ids {
+                src.push_str(&format!("        case {value}: return codec_name_{value};\n"));
+            }
+            src.push_str("        default: return NULL;\n    }\n}\n");
+        } else {
+            src.push_str(&format!("long long {name}(void) {{ return 0; }}\n"));
+        }
+    }
+    let stub_path = out_dir.join("ffmpeg_test_stubs.c");
+    if fs::write(&stub_path, src).is_ok() {
+        cc::Build::new().file(&stub_path).compile("ffmpeg_test_stubs");
+    }
+}
+
 fn hack_portfile(vcpkg_dir: &Path) {
     let portfile = vcpkg_dir.join("ports").join("ffmpeg").join("portfile.cmake");
     
@@ -124,7 +223,7 @@ fn hack_portfile(vcpkg_dir: &Path) {
 
     let content = fs::read_to_string(&portfile).unwrap();
     
-    let minimal_flags = "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,av1_cuvid,av1_qsv,aac,opus --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,av1_nvenc,hevc_nvenc,h264_nvenc,av1_amf,hevc_amf,h264_amf,av1_qsv,aac,opus,pcm_s16le --enable-parser=vp8,vp9,av1,aac,opus --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg --enable-muxer=webm,matroska,mp4,mov,ipod,null --enable-bsf=vp9_superframe,extract_extradata,aac_adtstoasc,av1_metadata,av1_frame_merge --enable-protocol=file";
+    let minimal_flags = "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,av1_cuvid,av1_qsv,aac,opus --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,av1_nvenc,av1_amf,av1_qsv,aac,opus,pcm_s16le --enable-parser=vp8,vp9,av1,aac,opus --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg --enable-muxer=webm,matroska,mp4,mov,ipod,null,3gp --enable-bsf=vp9_superframe,extract_extradata,aac_adtstoasc,av1_metadata,av1_frame_merge --enable-protocol=file";
     
     let new_content = content.replace(
         "set(OPTIONS \"--enable-pic",
@@ -283,6 +382,31 @@ fn main() {
                         env::set_var("LIBCLANG_PATH", candidate_path);
                     }
                     break;
+                }
+            }
+            // Visual Studio bundled LLVM (VC.Llvm.Clang component):
+            // <ProgramFiles>\Microsoft Visual Studio\<edition>\VC\Tools\Llvm\[x64\]bin
+            if env::var("LIBCLANG_PATH").is_err() {
+                let mut vs_roots: Vec<PathBuf> =
+                    vec![PathBuf::from(r"C:\Program Files\Microsoft Visual Studio")];
+                for var in ["ProgramFiles", "ProgramFiles(x86)"] {
+                    if let Ok(root) = env::var(var) {
+                        vs_roots.push(PathBuf::from(root).join("Microsoft Visual Studio"));
+                    }
+                }
+                'vs_search: for root in &vs_roots {
+                    let Ok(editions) = fs::read_dir(root) else { continue };
+                    for edition in editions.flatten() {
+                        for sub in [r"VC\Tools\Llvm\x64\bin", r"VC\Tools\Llvm\bin"] {
+                            let candidate = edition.path().join(sub);
+                            if candidate.join("libclang.dll").exists() {
+                                unsafe {
+                                    env::set_var("LIBCLANG_PATH", &candidate);
+                                }
+                                break 'vs_search;
+                            }
+                        }
+                    }
                 }
             }
         } else if target_os == "macos" {
@@ -549,6 +673,11 @@ fn main() {
         .join(triplet)
         .join("include/libavcodec/avcodec.h")
         .exists();
+    let ffmpeg_lib_present = {
+        let lib_dir = vcpkg_dir.join("installed").join(triplet).join("lib");
+        lib_dir.join("avcodec.lib").exists() || lib_dir.join("libavcodec.a").exists()
+    };
+    let ffmpeg_installed = ffmpeg_headers_present && ffmpeg_lib_present;
 
     // A partial cache restore may leave only a skeleton vcpkg directory
     // (no .git and/or no ports tree); drop it so the clone branch below
@@ -602,7 +731,7 @@ fn main() {
         if !status.success() {
             panic!("Failed to install ffmpeg via vcpkg");
         }
-    } else if !ffmpeg_headers_present || !env_flag("SKIP_FFMPEG_UPDATE") {
+    } else if !ffmpeg_installed || !env_flag("SKIP_FFMPEG_UPDATE") {
         // --- PINNED VCPKG UPDATE ---
         // Also taken when a cached vcpkg tree has no installed FFmpeg
         // headers (partial cache restore), even if updates are skipped.
@@ -617,7 +746,7 @@ fn main() {
 
         // Even if the pinned checkout failed, a tree without installed
         // headers must still go through install or the build cannot proceed.
-        if checkout_status || !ffmpeg_headers_present {
+        if checkout_status || !ffmpeg_installed {
             hack_portfile(&vcpkg_dir);
 
             let vcpkg_binary = if target_os == "windows" {
@@ -683,6 +812,8 @@ fn main() {
             .target_triplet(triplet)
             .find_package("ffmpeg")
             .expect("Failed to link ffmpeg from vcpkg");
+    } else {
+        link_ffmpeg_for_skip_build(&vcpkg_dir, triplet, &out_dir);
     }
 
     // Link target-specific libraries

@@ -176,6 +176,10 @@ pub struct SwsParams {
     pub dst_w: i32,
     pub dst_h: i32,
     pub dst_fmt: i32,
+    /// AVCOL_SPC_* matrix of the source frame (0 unless known).
+    pub colorspace: i32,
+    /// AVCOL_RANGE_* of the source frame (0 unless known).
+    pub color_range: i32,
 }
 
 pub struct CachedSws {
@@ -211,6 +215,9 @@ pub struct ImporterShared {
     pub worker_thread: Mutex<Option<JoinHandle<()>>>,
 
     pub audio: Mutex<AudioBufferState>,
+    /// Source video bit depth (8 for SDR). Gates 32f/16u pixel-format
+    /// preference in the async importer (SDR stays on the 8u fast path).
+    pub bit_depth: u8,
     pub hw_device_ctx: *mut AVBufferRef,
     pub last_decoded_frame: Mutex<i32>,
     pub temp_bgra64_buffer: Mutex<Vec<u16>>,

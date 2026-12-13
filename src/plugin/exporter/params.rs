@@ -1,6 +1,43 @@
 use std::ffi::c_void;
 use crate::*;
 
+/// Container dropdown choices (stored value, label) offered per codec.
+///
+/// QuickTime (.mov) choices are omitted for AV1/VP9 because movenc rejects
+/// them outside MP4 mode, and VP8 in MP4/MOV is rejected by movenc entirely
+/// (VP8 only offers Matroska/WebM). Values keep the historical numbering
+/// (0=mkv, 1=mp4, 2=hybrid mp4, 3=fragmented mp4, 7=webm) so saved presets
+/// stay interpretable; legacy values outside the offered set are coerced
+/// to `default_container` in `rebuild_dropdowns`.
+pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)] {
+    if file_type == u32::from_be_bytes(*b"Nuk8") {
+        &[
+            (0, "Matroska Video (.mkv)"),
+            (7, "WebM Video (.webm)"),
+        ]
+    } else {
+        &[
+            (0, "Matroska Video (.mkv)"),
+            (1, "MPEG-4 (.mp4)"),
+            (2, "Hybrid MP4 (.mp4)"),
+            (3, "Fragmented MP4 (.mp4)"),
+            (7, "WebM Video (.webm)"),
+        ]
+    }
+}
+
+/// Default container value per codec, matching `startup.rs`
+/// `fileTypeDefaultExtension` (AV1=mp4, VP9/VP8=webm). Regular MP4
+/// (faststart) is the AV1 default because post-export XMP injection by
+/// Premiere corrupts purely fragmented MP4 sample offsets.
+pub(crate) fn default_container(file_type: u32) -> i32 {
+    if file_type == u32::from_be_bytes(*b"Nuk8") || file_type == u32::from_be_bytes(*b"Nuk9") {
+        7
+    } else {
+        1
+    }
+}
+
 pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, param1: *mut c_void) -> prMALError {
     let param_rec = param1 as *mut exGenerateDefaultParamRec;
     if !param_rec.is_null() && !std_parms.is_null() {
@@ -94,17 +131,13 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown(ADBEBasicVideoGroup, ADBEVideoFieldType, "Field Order", 0); // progressive
                             builder.add_dropdown_item(ADBEVideoFieldType, 0, "Progressive");
                             
-                            // Container Format
+                            // Container Format (choices/default filtered per codec)
+                            let file_type = param_rec.fileType;
                             let container_id = b"ADBEVideoContainer\0";
-                            builder.add_dropdown(ADBEBasicVideoGroup, container_id, "File Extension", 2); // default Hybrid MP4 (now index 2)
-                            builder.add_dropdown_item(container_id, 0, "Matroska Video (.mkv)");
-                            builder.add_dropdown_item(container_id, 1, "MPEG-4 (.mp4)");
-                            builder.add_dropdown_item(container_id, 2, "Hybrid MP4 (.mp4)");
-                            builder.add_dropdown_item(container_id, 3, "Fragmented MP4 (.mp4)");
-                            builder.add_dropdown_item(container_id, 4, "QuickTime (.mov)");
-                            builder.add_dropdown_item(container_id, 5, "Hybrid MOV (.mov)");
-                            builder.add_dropdown_item(container_id, 6, "Fragmented MOV (.mov)");
-                            builder.add_dropdown_item(container_id, 7, "WebM Video (.webm)");
+                            builder.add_dropdown(ADBEBasicVideoGroup, container_id, "File Extension", default_container(file_type));
+                            for &(value, name) in container_choices(file_type) {
+                                builder.add_dropdown_item(container_id, value, name);
+                            }
 
                             // Color Space & Bit Depth
                             let colorspace_id = b"NukeVideoColorSpace\0";
@@ -163,7 +196,7 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
 
                             builder.add_float_param(encoder_settings_group, ADBEVideoTargetBitrate, "Target Bitrate [Mbps]", 10.0, 0.1, 300.0);
                             builder.add_float_param(encoder_settings_group, b"NukeVideoConstantQP\0", "Constant QP (CQ / CQP Value)", 30.0, 0.0, 63.0);
-                            builder.add_float_param(encoder_settings_group, b"NukeVideoTargetQuality\0", "Target Quality (CQ Value)", 30.0, 0.1, 300.0);
+                            builder.add_float_param(encoder_settings_group, b"NukeVideoTargetQuality\0", "Target Quality (CQ Value)", 30.0, 0.0, 63.0);
                             builder.add_float_param(encoder_settings_group, ADBEVideoMaxBitrate, "Max Bitrate [Mbps]", 12.0, 0.1, 300.0);
 
                             // Presets
@@ -186,7 +219,7 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
 
                             // Multipass Mode
                             let nuke_multipass_id = b"NukeMultipass\0";
-                            builder.add_dropdown(encoder_settings_group, nuke_multipass_id, "Multipass Mode", 1); // default Quarter Resolution
+                            builder.add_dropdown(encoder_settings_group, nuke_multipass_id, "Multipass Mode", 0); // default Single Pass (software 2-pass renders the timeline twice)
                             builder.add_dropdown_item(nuke_multipass_id, 0, "Single Pass");
                             builder.add_dropdown_item(nuke_multipass_id, 1, "Two Passes (Quarter Resolution)");
                             builder.add_dropdown_item(nuke_multipass_id, 2, "Two Passes (Full Resolution)");
@@ -209,8 +242,7 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown_item(bframe_ref_id, 1, "Each B-Frame");
                             builder.add_dropdown_item(bframe_ref_id, 2, "Middle B-Frame");
 
-                            // 4. Codec Specific Settings
-                            let file_type = param_rec.fileType;
+                            // 4. Codec Specific Settings (file_type declared above)
                             let nuka = u32::from_be_bytes(*b"NukA");
                             let nuk8 = u32::from_be_bytes(*b"Nuk8");
                             let nuk9 = u32::from_be_bytes(*b"Nuk9");
@@ -644,18 +676,23 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
     // Field Type
     rebuild_int_dropdown(ADBEVideoFieldType, &[(0, "Progressive")]);
 
-    // Container File Extension
+    // Container File Extension (filtered per codec; legacy preset values
+    // outside the offered set are coerced to the codec default below)
     let container_id = b"ADBEVideoContainer\0";
-    rebuild_int_dropdown(container_id, &[
-        (0, "Matroska Video (.mkv)"),
-        (1, "MPEG-4 (.mp4)"),
-        (2, "Hybrid MP4 (.mp4)"),
-        (3, "Fragmented MP4 (.mp4)"),
-        (4, "QuickTime (.mov)"),
-        (5, "Hybrid MOV (.mov)"),
-        (6, "Fragmented MOV (.mov)"),
-        (7, "WebM Video (.webm)"),
-    ]);
+    rebuild_int_dropdown(container_id, container_choices(file_type));
+    if let Some(get_param_value) = param_suite.GetParamValue {
+        let mut val: exParamValues = core::mem::zeroed();
+        if unsafe { get_param_value(ex_id, 0, container_id.as_ptr() as *const c_char, &mut val) } == 0
+            && !container_choices(file_type)
+                .iter()
+                .any(|&(v, _)| v == val.value.__bindgen_anon_1.intValue)
+        {
+            val.value.__bindgen_anon_1.intValue = default_container(file_type);
+            if let Some(change_param) = param_suite.ChangeParam {
+                unsafe { change_param(ex_id, 0, container_id.as_ptr() as *const c_char, &val) };
+            }
+        }
+    }
 
     // Color Space
     let colorspace_id = b"NukeVideoColorSpace\0";
@@ -827,5 +864,37 @@ pub unsafe fn handle_validate_param_changed(_std_parms: *mut exportStdParms, par
             }
     }
     malNoError as prMALError
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ft(s: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*s)
+    }
+
+    #[test]
+    fn container_defaults_per_codec() {
+        assert_eq!(default_container(ft(b"NukA")), 1);
+        assert_eq!(default_container(ft(b"Nuk9")), 7);
+        assert_eq!(default_container(ft(b"Nuk8")), 7);
+    }
+
+    #[test]
+    fn container_choices_filtered_per_codec() {
+        let vp8: Vec<i32> = container_choices(ft(b"Nuk8")).iter().map(|(v, _)| *v).collect();
+        assert_eq!(vp8, vec![0, 7]);
+
+        for f in [ft(b"NukA"), ft(b"Nuk9")] {
+            let choices: Vec<i32> = container_choices(f).iter().map(|(v, _)| *v).collect();
+            assert_eq!(choices, vec![0, 1, 2, 3, 7]);
+            // Default must always be among the offered choices.
+            assert!(choices.contains(&default_container(f)));
+        }
+        assert!(container_choices(ft(b"Nuk8"))
+            .iter()
+            .any(|(v, _)| *v == default_container(ft(b"Nuk8"))));
+    }
 }
 

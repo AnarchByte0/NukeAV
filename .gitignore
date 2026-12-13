@@ -4,3 +4,5 @@
 .idea/
 sdk/*.zip
 /vcpkg/
+.vcpkg/
+vcpkg-cache/

@@ -33,7 +33,9 @@ pub unsafe fn handle_startup(param1: *mut c_void) -> prMALError {
 
         info.wantsNoProgressBar = 0;
         info.hideInUI = 0;
-        info.doesNotSupportAudioOnly = 0;
+        // Video renderer/stream are mandatory in handle_export; tell the
+        // host not to offer audio-only exports with this exporter.
+        info.doesNotSupportAudioOnly = 1;
         info.canExportVideo = 1;
         info.canExportAudio = 1;
         info.singleFrameOnly = 0;

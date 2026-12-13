@@ -17,6 +17,38 @@ const AV_NOPTS_VALUE: i64 = i64::MIN;
 // FFERRTAG('E','O','F',' ') = -541478725; function-like macro, not in bindgen output.
 const AVERROR_EOF: i32 = -541_478_725;
 
+/// Map an `AVCOL_SPC_*` value to an `SWS_CS_*` matrix for sws conversion.
+/// Unspecified matrices default to BT.709 for HD widths and BT.601 for SD,
+/// instead of swscale's BT.601 default shifting colors on HD sources.
+fn importer_sws_matrix(colorspace: i32, src_w: i32) -> i32 {
+    match colorspace {
+        x if x == AVCOL_SPC_BT2020_NCL as i32 || x == AVCOL_SPC_BT2020_CL as i32 => {
+            SWS_CS_BT2020 as i32
+        }
+        x if x == AVCOL_SPC_BT709 as i32 => SWS_CS_ITU709 as i32,
+        x if x == AVCOL_SPC_BT470BG as i32 || x == AVCOL_SPC_SMPTE170M as i32 => {
+            SWS_CS_ITU601 as i32
+        }
+        x if x == AVCOL_SPC_SMPTE240M as i32 => SWS_CS_SMPTE240M as i32,
+        _ => {
+            if src_w >= 1280 {
+                SWS_CS_ITU709 as i32
+            } else {
+                SWS_CS_ITU601 as i32
+            }
+        }
+    }
+}
+
+/// Checked pixel count: cast to usize BEFORE multiplying so large frame
+/// dimensions cannot overflow i32.
+fn checked_pixel_count(width: i32, height: i32) -> Option<usize> {
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    (width as usize).checked_mul(height as usize)
+}
+
 fn pts_to_frame(pts: i64, start_time: i64, time_base: AVRational, avg_frame_rate: AVRational) -> i32 {
     let pts_offset = if start_time != AV_NOPTS_VALUE {
         pts - start_time
@@ -30,6 +62,20 @@ fn pts_to_frame(pts: i64, start_time: i64, time_base: AVRational, avg_frame_rate
     } else {
         0
     }
+}
+
+fn is_hw_frame_format(fmt: AVPixelFormat) -> bool {
+    fmt == AV_PIX_FMT_D3D11
+        || fmt == AV_PIX_FMT_D3D11VA_VLD
+        || fmt == AV_PIX_FMT_DXVA2_VLD
+        || fmt == AV_PIX_FMT_CUDA
+        || fmt == AV_PIX_FMT_VIDEOTOOLBOX
+}
+
+/// VFR gap: the previously decoded frame is still the active frame at
+/// `requested_frame`, and decoding overshot to `decoded_frame`.
+fn vfr_gap_should_clamp(prev_frame: i32, requested_frame: i32, decoded_frame: i32) -> bool {
+    prev_frame != i32::MIN && prev_frame < requested_frame && decoded_frame > requested_frame
 }
 
 /// Background thread worker loop for decoding video frames
@@ -47,10 +93,32 @@ pub fn worker_thread_loop(
 
     while let Ok(cmd) = rx.recv() {
         match cmd {
-            WorkerCommand::DecodeVideoFrame(requested_frame) => {
+            WorkerCommand::DecodeVideoFrame(mut requested_frame) => {
+                // Drain stale queued requests (timeline scrubbing can queue
+                // hundreds of obsolete decodes): keep only the most recent.
+                let mut terminate_after = false;
+                while let Ok(next_cmd) = rx.try_recv() {
+                    match next_cmd {
+                        WorkerCommand::DecodeVideoFrame(next_frame) => {
+                            if next_frame != requested_frame {
+                                let superseded = requested_frame;
+                                requested_frame = next_frame;
+                                {
+                                    let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    cache_guard.decoding_in_progress.remove(&superseded);
+                                }
+                                cache.1.notify_all();
+                            }
+                        }
+                        WorkerCommand::Terminate => {
+                            terminate_after = true;
+                            break;
+                        }
+                    }
+                }
                 // Check if already in cache
                 {
-                    let guard = cache.0.lock().unwrap();
+                    let guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.frame_cache.iter().any(|f| f.frame_number == requested_frame) {
                         cache.1.notify_all();
                         continue;
@@ -58,7 +126,7 @@ pub fn worker_thread_loop(
                 }
 
                 // Lock context to perform seek and decode
-                let mut ffmpeg_guard = ffmpeg.lock().unwrap();
+                let mut ffmpeg_guard = ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
                 let ffmpeg = &mut *ffmpeg_guard;
 
                 unsafe {
@@ -98,7 +166,18 @@ pub fn worker_thread_loop(
                         );
                         if seek_res < 0 {
                             crate::log_debug!("worker: seek to frame {} failed: {}", requested_frame, seek_res);
-                            break;
+                            // Do NOT break the worker loop: clear the pending
+                            // flag, wake waiters, and take the next command.
+                            drop(ffmpeg_guard);
+                            {
+                                let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                                cache_guard.decoding_in_progress.remove(&requested_frame);
+                            }
+                            cache.1.notify_all();
+                            if terminate_after {
+                                break;
+                            }
+                            continue;
                         }
                         avcodec_flush_buffers(ffmpeg.codec_ctx);
                     }
@@ -111,13 +190,20 @@ pub fn worker_thread_loop(
                         let receive_res = avcodec_receive_frame(ffmpeg.codec_ctx, ffmpeg.frame);
                         if receive_res == 0 {
                             let fmt = (*ffmpeg.frame).format;
-                            let is_hw = fmt == AV_PIX_FMT_D3D11
-                                || fmt == AV_PIX_FMT_D3D11VA_VLD
-                                || fmt == AV_PIX_FMT_DXVA2_VLD
-                                || fmt == AV_PIX_FMT_CUDA;
-                            
+                            let is_hw = is_hw_frame_format(fmt);
+
+                            // Read the timestamp BEFORE any GPU->CPU transfer so
+                            // intermediate GOP frames can be skipped on the GPU
+                            // instead of transferring every frame to RAM.
+                            let pts = if (*ffmpeg.frame).best_effort_timestamp != AV_NOPTS_VALUE {
+                                (*ffmpeg.frame).best_effort_timestamp
+                            } else {
+                                (*ffmpeg.frame).pts
+                            };
+                            let decoded_frame = pts_to_frame(pts, start_time, time_base, avg_frame_rate);
+
                             let mut sw_frame: *mut AVFrame = ptr::null_mut();
-                            let target_frame = if is_hw {
+                            let target_frame = if is_hw && decoded_frame >= requested_frame - 1 {
                                 sw_frame = av_frame_alloc();
                                 if av_hwframe_transfer_data(sw_frame, ffmpeg.frame, 0) == 0 {
                                     (*sw_frame).pts = (*ffmpeg.frame).pts;
@@ -129,20 +215,22 @@ pub fn worker_thread_loop(
                                     ffmpeg.frame
                                 }
                             } else {
+                                // Software frame, or HW frame far behind the
+                                // request: keep the (cheap, ref-counted) HW
+                                // frame and skip the GPU->CPU transfer.
                                 ffmpeg.frame
                             };
 
-                            let pts = if (*target_frame).best_effort_timestamp != AV_NOPTS_VALUE {
-                                (*target_frame).best_effort_timestamp
-                            } else {
-                                (*target_frame).pts
-                            };
-                            
-                            let decoded_frame = pts_to_frame(pts, start_time, time_base, avg_frame_rate);
-
                             // Remember the last frame actually seen so an
-                            // end-of-stream request can be clamped instead of
-                            // failing forever.
+                            // end-of-stream or VFR request can be clamped
+                            // instead of failing forever. Keep the previous
+                            // frame clone separately for the VFR-gap case.
+                            let prev_frame_number = last_frame_number;
+                            let mut prev_frame_clone = if last_frame_clone.is_null() {
+                                ptr::null_mut()
+                            } else {
+                                av_frame_clone(last_frame_clone)
+                            };
                             last_frame_number = decoded_frame;
                             av_frame_free(&mut last_frame_clone);
                             last_frame_clone = av_frame_clone(target_frame);
@@ -154,9 +242,10 @@ pub fn worker_thread_loop(
                                     if !sw_frame.is_null() {
                                         av_frame_free(&mut sw_frame);
                                     }
+                                    av_frame_free(&mut prev_frame_clone);
                                     break;
                                 }
-                                let mut cache_guard = cache.0.lock().unwrap();
+                                let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                                 let limit = crate::utils::importer::get_dynamic_cache_size();
                                 if cache_guard.frame_cache.len() >= limit
                                     && let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
@@ -170,24 +259,25 @@ pub fn worker_thread_loop(
                                 if !sw_frame.is_null() {
                                     av_frame_free(&mut sw_frame);
                                 }
+                                av_frame_free(&mut prev_frame_clone);
                                 break;
                             }
                             if decoded_frame < requested_frame {
                                 if !sw_frame.is_null() {
                                     av_frame_free(&mut sw_frame);
                                 }
+                                av_frame_free(&mut prev_frame_clone);
                                 continue;
                             }
                             if decoded_frame > requested_frame {
                                 // Overshot (VFR, dropped frame or rounding):
-                                // cache the frame under its real number and
-                                // retry once from the preceding keyframe.
+                                // cache the frame under its real number.
                                 // Never serve it as `requested_frame`.
                                 let cloned = av_frame_clone(target_frame);
                                 if cloned.is_null() {
                                     crate::log_debug!("handle_import_image: av_frame_clone failed for decoded_frame={}", decoded_frame);
                                 } else {
-                                    let mut cache_guard = cache.0.lock().unwrap();
+                                    let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                                     let limit = crate::utils::importer::get_dynamic_cache_size();
                                     if cache_guard.frame_cache.len() >= limit
                                         && let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
@@ -201,6 +291,27 @@ pub fn worker_thread_loop(
                                 if !sw_frame.is_null() {
                                     av_frame_free(&mut sw_frame);
                                 }
+                                if vfr_gap_should_clamp(prev_frame_number, requested_frame, decoded_frame)
+                                    && !prev_frame_clone.is_null()
+                                {
+                                    // VFR gap: the previous frame is still the
+                                    // active frame at requested_frame. Serve a
+                                    // clone of it under the requested number.
+                                    let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    let limit = crate::utils::importer::get_dynamic_cache_size();
+                                    if cache_guard.frame_cache.len() >= limit
+                                        && let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                            av_frame_free(&mut oldest.frame);
+                                        }
+                                    cache_guard.frame_cache.push_back(CachedFrame {
+                                        frame_number: requested_frame,
+                                        frame: prev_frame_clone,
+                                    });
+                                    prev_frame_clone = ptr::null_mut(); // ownership transferred to cache
+                                    last_decoded_frame = requested_frame;
+                                    break;
+                                }
+                                av_frame_free(&mut prev_frame_clone);
                                 if overshoot_seeks >= 1 {
                                     break;
                                 }
@@ -261,9 +372,25 @@ pub fn worker_thread_loop(
                     let near_end = last_frame_number != i32::MIN
                         && (requested_frame as i64 - last_frame_number as i64).abs() <= 10;
                     if reached_eof && near_end && !last_frame_clone.is_null() {
-                        let clamped = av_frame_clone(last_frame_clone);
+                        // The kept last frame may still be a HW frame on the
+                        // GPU (transfer skipped for far-behind frames);
+                        // materialize a CPU copy before caching it.
+                        let mut clamp_sw: *mut AVFrame = ptr::null_mut();
+                        let clamp_src = if is_hw_frame_format((*last_frame_clone).format) {
+                            clamp_sw = av_frame_alloc();
+                            if !clamp_sw.is_null() && av_hwframe_transfer_data(clamp_sw, last_frame_clone, 0) == 0 {
+                                clamp_sw
+                            } else {
+                                av_frame_free(&mut clamp_sw);
+                                last_frame_clone
+                            }
+                        } else {
+                            last_frame_clone
+                        };
+                        let clamped = av_frame_clone(clamp_src);
+                        av_frame_free(&mut clamp_sw);
                         if !clamped.is_null() {
-                            let mut cache_guard = cache.0.lock().unwrap();
+                            let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                             let limit = crate::utils::importer::get_dynamic_cache_size();
                             if cache_guard.frame_cache.len() >= limit
                                 && let Some(mut oldest) = cache_guard.frame_cache.pop_front()
@@ -280,9 +407,12 @@ pub fn worker_thread_loop(
 
                 // Notify waiters
                 {
-                    let mut cache_guard = cache.0.lock().unwrap();
+                    let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                     cache_guard.decoding_in_progress.remove(&requested_frame);
                     cache.1.notify_all();
+                }
+                if terminate_after {
+                    break;
                 }
             }
             WorkerCommand::Terminate => break,
@@ -318,7 +448,7 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
     let dst_h = import_image.dstHeight;
     let pix_fmt = import_image.pixformat;
 
-    crate::log_debug!("handle_import_image: frame={}, dstSize={}x{}, format={}", requested_frame, dst_w, dst_h, pix_fmt);
+    crate::log_verbose!("handle_import_image: frame={}, dstSize={}x{}, format={}", requested_frame, dst_w, dst_h, pix_fmt);
 
     if import_image.pix.is_null() || dst_w <= 0 || dst_h <= 0 {
         return malUnknownError as prMALError;
@@ -328,7 +458,7 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
     let mut target_frame: *mut AVFrame = ptr::null_mut();
     {
         let (lock, cvar) = &*shared.cache;
-        let mut state = lock.lock().unwrap();
+        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
         
         for entry in &state.frame_cache {
             if entry.frame_number == requested_frame {
@@ -347,9 +477,13 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             }
 
             while state.decoding_in_progress.contains(&requested_frame) && !state.frame_cache.iter().any(|f| f.frame_number == requested_frame) {
-                let (new_state, timeout_result) = cvar.wait_timeout(state, Duration::from_secs(CONDVAR_TIMEOUT_SECS)).unwrap();
+                let (new_state, timeout_result) = cvar.wait_timeout(state, Duration::from_secs(CONDVAR_TIMEOUT_SECS)).unwrap_or_else(|e| e.into_inner());
                 if timeout_result.timed_out() {
                     crate::log_debug!("handle_import_image: timeout waiting for frame={}", requested_frame);
+                    // Unwedge future requests for this frame.
+                    let mut timed_out_state = new_state;
+                    timed_out_state.decoding_in_progress.remove(&requested_frame);
+                    cvar.notify_all();
                     return malUnknownError as prMALError;
                 }
                 state = new_state;
@@ -393,6 +527,8 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             dst_w: import_image.dstWidth,
             dst_h: import_image.dstHeight,
             dst_fmt,
+            colorspace: (*target_frame).colorspace as i32,
+            color_range: (*target_frame).color_range as i32,
         };
         let mut sws_guard = shared.sws_cache.lock().unwrap_or_else(|e| e.into_inner());
         let needs_recreate = match sws_guard.as_ref() {
@@ -419,6 +555,14 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             if ctx.is_null() {
                 return false;
             }
+            // Match the conversion matrix/range to the frame tags instead
+            // of swscale's BT.601 limited-range default.
+            let matrix = importer_sws_matrix(params.colorspace, params.src_w);
+            let coeffs = sws_getCoefficients(matrix);
+            if !coeffs.is_null() {
+                let src_range = if params.color_range == AVCOL_RANGE_JPEG as i32 { 1 } else { 0 };
+                sws_setColorspaceDetails(ctx, coeffs, src_range, coeffs, 1, 0, 1 << 16, 1 << 16);
+            }
             *sws_guard = Some(CachedSws { ctx, params });
         }
         let ctx = sws_guard.as_ref().unwrap().ctx;
@@ -439,8 +583,8 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
     {
         let width = import_image.dstWidth;
         let height = import_image.dstHeight;
-        let num_pixels = (width * height) as usize;
-        let row_values = (width * 4) as usize;
+        let num_pixels = checked_pixel_count(width, height).unwrap_or(usize::MAX);
+        let row_values = (width as usize).saturating_mul(4);
         let mut temp_buf = shared.temp_bgra64_buffer.lock().unwrap_or_else(|e| e.into_inner());
         // Pre-allocate with capacity for max expected resolution (8K = 7680x4320 = 33M pixels)
         // Cap at 8K to avoid excessive memory: 7680*4320*4 = 132M elements * 2 bytes = 264MB
@@ -461,7 +605,7 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
 
         let dest_start = temp_buf.as_mut_ptr().add((height - 1) as usize * row_values);
         let mut dest_data: [*mut u8; 4] = [dest_start as *mut u8, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
-        let mut dest_linesize: [i32; 4] = [-(width * 8), 0, 0, 0];
+        let mut dest_linesize: [i32; 4] = [-width.saturating_mul(8), 0, 0, 0];
 
         let sws_success = run_sws(AV_PIX_FMT_BGRA64LE, &mut dest_data, &mut dest_linesize);
 
@@ -485,7 +629,7 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             return_error = malNoError as prMALError;
         }
     } else {
-        let dest_start = (import_image.pix as *mut u8).add(((import_image.dstHeight - 1) * import_image.rowbytes) as usize);
+        let dest_start = (import_image.pix as *mut u8).add(((import_image.dstHeight - 1) as usize).saturating_mul(import_image.rowbytes.max(0) as usize));
         let mut dest_data: [*mut u8; 4] = [dest_start, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
         let mut dest_linesize: [i32; 4] = [-import_image.rowbytes, 0, 0, 0];
 
@@ -496,7 +640,58 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
 
     av_frame_free(&mut target_frame);
     
-    crate::log_debug!("handle_import_image returned: {} for frame={}", return_error, requested_frame);
-    
+    crate::log_verbose!("handle_import_image returned: {} for frame={}", return_error, requested_frame);
+
     return_error
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sws_matrix_selection() {
+        assert_eq!(
+            importer_sws_matrix(AVCOL_SPC_BT2020_NCL as i32, 3840),
+            SWS_CS_BT2020 as i32
+        );
+        assert_eq!(
+            importer_sws_matrix(AVCOL_SPC_BT709 as i32, 1920),
+            SWS_CS_ITU709 as i32
+        );
+        assert_eq!(
+            importer_sws_matrix(AVCOL_SPC_SMPTE170M as i32, 720),
+            SWS_CS_ITU601 as i32
+        );
+        // Unspecified: HD defaults to BT.709, SD to BT.601.
+        assert_eq!(
+            importer_sws_matrix(AVCOL_SPC_UNSPECIFIED as i32, 1920),
+            SWS_CS_ITU709 as i32
+        );
+        assert_eq!(
+            importer_sws_matrix(AVCOL_SPC_UNSPECIFIED as i32, 720),
+            SWS_CS_ITU601 as i32
+        );
+    }
+
+    #[test]
+    fn checked_pixel_count_avoids_i32_overflow() {
+        assert_eq!(checked_pixel_count(1920, 1080), Some(1920 * 1080));
+        assert_eq!(checked_pixel_count(0, 1080), None);
+        assert_eq!(checked_pixel_count(1920, -1), None);
+        // Product exceeds i32::MAX but fits usize on 64-bit.
+        assert_eq!(
+            checked_pixel_count(100_000, 100_000),
+            Some(10_000_000_000usize)
+        );
+    }
+
+    #[test]
+    fn vfr_gap_clamp_predicate() {
+        assert!(vfr_gap_should_clamp(10, 15, 20));
+        assert!(!vfr_gap_should_clamp(15, 15, 20));
+        assert!(!vfr_gap_should_clamp(i32::MIN, 15, 20));
+        assert!(!vfr_gap_should_clamp(20, 15, 20));
+        assert!(!vfr_gap_should_clamp(10, 15, 15));
+    }
 }

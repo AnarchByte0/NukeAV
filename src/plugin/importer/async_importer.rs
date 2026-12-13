@@ -287,7 +287,7 @@ unsafe fn async_importer_entry_inner(
     param: *mut c_void,
     async_data: &AsyncImporterData,
 ) -> prMALError {
-    crate::log_debug!("async_importer_entry called: selector = {}", selector);
+    crate::log_verbose!("async_importer_entry called: selector = {}", selector);
 
     // aiInitiateAsyncRead — queue the request and return immediately.
     if selector == aiInitiateAsyncRead as c_int {
@@ -319,7 +319,7 @@ unsafe fn async_importer_entry_inner(
     // aiGetFrame — actually decode and deliver the frame.
     if selector == aiGetFrame as c_int {
         let res = handle_ai_get_frame(param, async_data);
-        crate::log_debug!("async_importer_entry: aiGetFrame returned {}", res);
+        crate::log_verbose!("async_importer_entry: aiGetFrame returned {}", res);
         return res;
     }
 
@@ -337,7 +337,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData
         return aiUnknownError as prMALError;
     }
 
-    crate::log_debug!(
+    crate::log_verbose!(
         "handle_ai_get_frame: shared={:p}, fps={}/{}",
         Arc::as_ptr(&async_data.shared),
         async_data.fps_num,
@@ -354,7 +354,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData
     // Use i128 arithmetic to avoid overflow on long clips.
     let frame_number = pr_time_to_frame(frame_time, async_data.fps_num, async_data.fps_den);
 
-    crate::log_debug!(
+    crate::log_verbose!(
         "handle_ai_get_frame: frame_time={}, frame_number={}, fps={}/{}",
         frame_time,
         frame_number,
@@ -362,7 +362,9 @@ unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData
         async_data.fps_den
     );
 
-    // Choose pixel format & size — prefer BGRA_4444_32f (HDR float), fall back to 8u.
+    // Choose pixel format & size — prefer BGRA_4444_32f (HDR float) only for
+    // >8-bit sources; 8-bit SDR stays on the fast 8u path.
+    let prefer_hdr = async_data.shared.bit_depth > 8;
     let mut chosen_fmt = PrPixelFormat_PrPixelFormat_BGRA_4444_8u;
     let mut chosen_width = async_data.vid_width;
     let mut chosen_height = async_data.vid_height;
@@ -370,7 +372,7 @@ unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData
         let mut found_index = 0;
         for i in 0..(num_formats as usize) {
             let fmt = (*formats_ptr.add(i)).inPixelFormat;
-            if fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f {
+            if fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f && prefer_hdr {
                 chosen_fmt = fmt;
                 found_index = i;
                 break;
@@ -449,8 +451,8 @@ unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData
     let bounds = prRect {
         top:    0,
         left:   0,
-        bottom: height as i16,
-        right:  width as i16,
+        bottom: height.clamp(0, i16::MAX as i32) as i16,
+        right:  width.clamp(0, i16::MAX as i32) as i16,
     };
 
     let create_ppix_fn = match ppix_creator.CreatePPix {
@@ -627,7 +629,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
     
     // FPS as rational to avoid float precision issues
     let (fps_num, fps_den) = {
-        let ffmpeg = shared.ffmpeg.lock().unwrap();
+        let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         let stream = *(*ffmpeg.format_ctx).streams.add(shared.video_stream_idx as usize);
         let mut rate = (*stream).avg_frame_rate;
         if rate.num <= 0 || rate.den <= 0 {
@@ -643,11 +645,12 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
     // i128 arithmetic for PrTime to frame conversion (avoids overflow on long clips)
     let frame_number = pr_time_to_frame(frame_time, fps_num, fps_den);
     
+    let prefer_hdr = shared.bit_depth > 8;
     let mut chosen_fmt = PrPixelFormat_PrPixelFormat_BGRA_4444_8u;
     let mut chosen_width = 1920;
     let mut chosen_height = 1080;
     {
-        let ffmpeg = shared.ffmpeg.lock().unwrap();
+        let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         if !ffmpeg.codec_ctx.is_null() {
             chosen_width = (*ffmpeg.codec_ctx).width;
             chosen_height = (*ffmpeg.codec_ctx).height;
@@ -658,7 +661,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
         let mut found_index = 0;
         for i in 0..(num_formats as usize) {
             let fmt = (*formats_ptr.add(i)).inPixelFormat;
-            if fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f {
+            if fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f && prefer_hdr {
                 chosen_fmt = fmt;
                 found_index = i;
                 break;
@@ -675,7 +678,7 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
             chosen_height = req_h;
         }
     }
-    
+
     let width = chosen_width;
     let height = chosen_height;
     
@@ -727,8 +730,8 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
     let bounds = prRect {
         top: 0,
         left: 0,
-        bottom: height as i16,
-        right: width as i16,
+        bottom: height.clamp(0, i16::MAX as i32) as i16,
+        right: width.clamp(0, i16::MAX as i32) as i16,
     };
     
     let create_ppix_fn = match ppix_creator.CreatePPix {

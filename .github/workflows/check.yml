@@ -33,7 +33,8 @@ jobs:
       run: |
         mkdir -p sdk
         if [ -n "$ADOBE_SDK_URL" ]; then
-          curl -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          unzip -tq sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Windows.zip"
         else
           if [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Windows.zip" ]; then
@@ -48,3 +49,59 @@ jobs:
         # the real FFmpeg/vcpkg build runs on release tags.
         SKIP_FFMPEG_BUILD: "1"
       run: cargo clippy --all-targets --locked -- -D warnings
+
+    - name: Test
+      env:
+        SKIP_FFMPEG_BUILD: "1"
+      run: cargo test --locked
+
+  check-macos:
+    name: Check (macOS, fallback FFmpeg bindings)
+    # Catch SysV/Apple ABI mismatches (e.g. va_list) on main before tagging.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: macos-latest
+
+    steps:
+    - name: Checkout repository
+      uses: actions/checkout@v5
+
+    - name: Set up Rust toolchain
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
+        targets: x86_64-apple-darwin
+
+    - name: Cache Rust crates
+      uses: Swatinem/rust-cache@v2
+
+    - name: Download Adobe Premiere Pro SDK (macOS)
+      shell: bash
+      env:
+        ADOBE_SDK_URL: ${{ secrets.ADOBE_SDK_URL }}
+      run: |
+        mkdir -p sdk
+        if [ -n "$ADOBE_SDK_URL" ]; then
+          curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          unzip -tq sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
+          mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Mac.zip"
+        else
+          if [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Mac.zip" ] && [ ! -f "sdk/Premiere Pro 26.0 C++ SDK Windows.zip" ]; then
+            echo "ERROR: Adobe Premiere Pro SDK zip not found! Set the ADOBE_SDK_URL secret."
+            exit 1
+          fi
+        fi
+
+    - name: Clippy (host)
+      env:
+        SKIP_FFMPEG_BUILD: "1"
+      run: cargo clippy --all-targets --locked -- -D warnings
+
+    - name: Clippy (x86_64 cross-check)
+      env:
+        SKIP_FFMPEG_BUILD: "1"
+      run: cargo clippy --all-targets --locked --target x86_64-apple-darwin -- -D warnings
+
+    - name: Test
+      env:
+        SKIP_FFMPEG_BUILD: "1"
+      run: cargo test --locked

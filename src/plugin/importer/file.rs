@@ -23,10 +23,11 @@ pub unsafe extern "C" fn get_format(
     let mut i = 0;
     while *pix_fmts.add(i) != AV_PIX_FMT_NONE {
         let fmt = *pix_fmts.add(i);
-        if (fmt == AV_PIX_FMT_D3D11 
-            || fmt == AV_PIX_FMT_D3D11VA_VLD 
-            || fmt == AV_PIX_FMT_DXVA2_VLD 
-            || fmt == AV_PIX_FMT_CUDA)
+        if (fmt == AV_PIX_FMT_D3D11
+            || fmt == AV_PIX_FMT_D3D11VA_VLD
+            || fmt == AV_PIX_FMT_DXVA2_VLD
+            || fmt == AV_PIX_FMT_CUDA
+            || fmt == AV_PIX_FMT_VIDEOTOOLBOX)
             && !(*ctx).hw_device_ctx.is_null() {
                 crate::log_debug!("get_format: SELECTED HW FORMAT = {}", fmt);
                 return fmt;
@@ -86,6 +87,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
 
     let mut codec_ctx: *mut AVCodecContext = ptr::null_mut();
     let mut hw_device_ctx: *mut AVBufferRef = ptr::null_mut();
+    let mut bit_depth: u8 = 8;
 
     // Audio-only files (e.g. Opus with cover art) are valid: skip the video
     // decoder and worker in that case.
@@ -112,7 +114,15 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         return PrImporterReturnValue_imBadFile as prMALError;
     }
 
-    let codec = avcodec_find_decoder(codec_id);
+    // With GPU acceleration on Windows, prefer the native AV1 decoder: it
+    // honors D3D11VA/CUDA hw_device_ctx, while libdav1d silently ignores
+    // it and decodes on CPU. Fall back to the generic decoder if unavailable.
+    let codec = if codec_name == "av1" && crate::utils::importer::is_gpu_acceleration_enabled() {
+        let native = avcodec_find_decoder_by_name(c"av1".as_ptr());
+        if !native.is_null() { native } else { avcodec_find_decoder(codec_id) }
+    } else {
+        avcodec_find_decoder(codec_id)
+    };
     if codec.is_null() {
         avformat_close_input(&mut fmt_ctx);
         return malUnknownError as prMALError;
@@ -131,6 +141,16 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         return malUnknownError as prMALError;
     }
 
+    // Source bit depth gates HDR pixel-format preference in the importer.
+    {
+        let desc = av_pix_fmt_desc_get((*codec_ctx).pix_fmt);
+        if !desc.is_null() && (*desc).comp[0].depth > 0 {
+            bit_depth = (*desc).comp[0].depth.clamp(0, u8::MAX as i32) as u8;
+        } else if (*video_codec_par).bits_per_raw_sample > 0 {
+            bit_depth = (*video_codec_par).bits_per_raw_sample.clamp(0, u8::MAX as i32) as u8;
+        }
+    }
+
     // Configure multi-threaded slice decoding (zero latency, high CPU parallelization)
     (*codec_ctx).thread_count = 0; // Auto-detect core count
     (*codec_ctx).thread_type = crate::ffmpeg_ffi::FF_THREAD_SLICE as i32;
@@ -138,28 +158,44 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     let mut chosen_hw_name = "disabled (software fallback)";
 
     if crate::utils::importer::is_gpu_acceleration_enabled() {
-        // Try initializing D3D11VA
-        let mut err = av_hwdevice_ctx_create(
-            &mut hw_device_ctx,
-            AV_HWDEVICE_TYPE_D3D11VA,
-            ptr::null(),
-            ptr::null_mut(),
-            0
-        );
-
-        if err == 0 {
-            chosen_hw_name = "D3D11VA";
-        } else {
-            // Try CUDA
-            err = av_hwdevice_ctx_create(
+        #[cfg(target_os = "macos")]
+        {
+            let err = av_hwdevice_ctx_create(
                 &mut hw_device_ctx,
-                AV_HWDEVICE_TYPE_CUDA,
+                AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
                 ptr::null(),
                 ptr::null_mut(),
                 0
             );
             if err == 0 {
-                chosen_hw_name = "CUDA";
+                chosen_hw_name = "VideoToolbox";
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            // Try initializing D3D11VA
+            let mut err = av_hwdevice_ctx_create(
+                &mut hw_device_ctx,
+                AV_HWDEVICE_TYPE_D3D11VA,
+                ptr::null(),
+                ptr::null_mut(),
+                0
+            );
+
+            if err == 0 {
+                chosen_hw_name = "D3D11VA";
+            } else {
+                // Try CUDA
+                err = av_hwdevice_ctx_create(
+                    &mut hw_device_ctx,
+                    AV_HWDEVICE_TYPE_CUDA,
+                    ptr::null(),
+                    ptr::null_mut(),
+                    0
+                );
+                if err == 0 {
+                    chosen_hw_name = "CUDA";
+                }
             }
         }
     } else {
@@ -248,10 +284,18 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     // demuxer away mid-decode, producing missing frames).
     let mut audio_format_ctx: *mut AVFormatContext = ptr::null_mut();
     let mut audio_packet = av_packet_alloc();
-    if audio_stream_idx != -1 && !audio_codec_ctx.is_null()
-        && avformat_open_input(&mut audio_format_ctx, path_c.as_ptr(), ptr::null_mut(), ptr::null_mut()) != 0 {
+    if audio_stream_idx != -1 && !audio_codec_ctx.is_null() {
+        if avformat_open_input(&mut audio_format_ctx, path_c.as_ptr(), ptr::null_mut(), ptr::null_mut()) != 0 {
+            audio_format_ctx = ptr::null_mut();
+        } else if avformat_find_stream_info(audio_format_ctx, ptr::null_mut()) < 0
+            || audio_stream_idx >= (*audio_format_ctx).nb_streams as i32
+        {
+            // Dedicated demuxer must agree on the audio stream index;
+            // otherwise disable audio instead of reading the wrong stream.
+            avformat_close_input(&mut audio_format_ctx);
             audio_format_ctx = ptr::null_mut();
         }
+    }
     if audio_format_ctx.is_null() {
         // No separate context available: disable the audio path rather than
         // fall back to sharing the video demuxer.
@@ -319,6 +363,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
             needs_first_pts: false,
         }),
         hw_device_ctx,
+        bit_depth,
         last_decoded_frame: Mutex::new(-999999),
         temp_bgra64_buffer: Mutex::new(Vec::new()),
         sws_cache: Mutex::new(None),

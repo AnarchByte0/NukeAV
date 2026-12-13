@@ -19,13 +19,53 @@ static LOG_FILE: OnceLock<Mutex<Option<std::fs::File>>> = OnceLock::new();
 
 fn get_log_file() -> MutexGuard<'static, Option<std::fs::File>> {
     LOG_FILE.get_or_init(|| {
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(std::env::temp_dir().join("NukeAV_debug.log"))
-            .ok();
+        let path = std::env::temp_dir().join("NukeAV_debug.log");
+        // Bound log growth across Premiere sessions.
+        let oversize = std::fs::metadata(&path)
+            .map(|m| m.len() > 10 * 1024 * 1024)
+            .unwrap_or(false);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true);
+        if oversize {
+            opts.truncate(true);
+        } else {
+            opts.append(true);
+        }
+        let file = opts.open(path).ok();
         Mutex::new(file)
     }).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Verbose per-frame/per-selector logging is opt-in (`NUKEAV_DEBUG=1` or
+/// `debug_logging=true` in NukeAV/config.txt); INFO/WARN/ERROR always log.
+pub fn verbose_logging_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        if let Ok(v) = std::env::var("NUKEAV_DEBUG")
+            && matches!(v.trim(), "1" | "true" | "TRUE" | "True")
+        {
+            return true;
+        }
+        let appdata = if cfg!(target_os = "windows") {
+            std::env::var("APPDATA").ok()
+        } else {
+            std::env::var("HOME").ok().map(|h| format!("{h}/Library/Application Support"))
+        };
+        let Some(dir) = appdata else { return false };
+        let path = std::path::PathBuf::from(dir).join("NukeAV").join("config.txt");
+        let Ok(content) = std::fs::read_to_string(path) else { return false };
+        content.lines().any(|line| {
+            let line = line.trim();
+            !line.starts_with('#')
+                && line
+                    .split_once('=')
+                    .map(|(k, v)| {
+                        k.trim() == "debug_logging"
+                            && matches!(v.trim(), "1" | "true" | "TRUE" | "True")
+                    })
+                    .unwrap_or(false)
+        })
+    })
 }
 
 #[macro_export]
@@ -38,6 +78,17 @@ macro_rules! log_debug {
         if let Some(file) = guard.as_mut() {
             let _ = std::io::Write::write_all(file, format!($($arg)*).as_bytes());
             let _ = std::io::Write::write_all(file, b"\n");
+        }
+    }};
+}
+
+/// Verbose variant of `log_debug!` for per-frame/per-selector spam logs;
+/// only emitted when `verbose_logging_enabled()` (env/config opt-in).
+#[macro_export]
+macro_rules! log_verbose {
+    ($($arg:tt)*) => {{
+        if $crate::verbose_logging_enabled() {
+            $crate::log_debug!($($arg)*);
         }
     }};
 }
@@ -61,7 +112,7 @@ pub unsafe extern "C" fn xImportEntry(
     param2: *mut c_void,
 ) -> prMALError {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        log_debug!(
+        log_verbose!(
             "xImportEntry called: selector = {}, std_parms = {:?}, param1 = {:?}, param2 = {:?}",
             selector,
             std_parms,
@@ -75,7 +126,7 @@ pub unsafe extern "C" fn xImportEntry(
         }
 
         let res = importer::handle_import_selector(selector, std_parms, param1, param2);
-        log_debug!("xImportEntry returned: {} for selector = {}", res, selector);
+        log_verbose!("xImportEntry returned: {} for selector = {}", res, selector);
         res
     }));
 
@@ -100,7 +151,7 @@ pub unsafe extern "C" fn xSDKExport(
     param2: *mut c_void,
 ) -> prMALError {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        log_debug!(
+        log_verbose!(
             "xSDKExport called: selector = {}, std_parms = {:?}, param1 = {:?}, param2 = {:?}",
             selector,
             std_parms,
@@ -114,7 +165,7 @@ pub unsafe extern "C" fn xSDKExport(
         }
 
         let res = exporter::handle_export_selector(selector, std_parms, param1, param2);
-        log_debug!("xSDKExport returned: {} for selector = {}", res, selector);
+        log_verbose!("xSDKExport returned: {} for selector = {}", res, selector);
         res
     }));
 

@@ -39,8 +39,35 @@ pub fn f32_to_bgra64(src: &[f32], dst: &mut [u16]) {
 }
 
 /// Convert a BGRA64 buffer to Adobe's 16-bit-per-component BGRA buffer.
+///
+/// Premiere's `BGRA_4444_16u` range is `0..=32768` (32768 = 1.0 white), NOT
+/// `0..=65535`, so values are rescaled (with rounding) from the FFmpeg
+/// `BGRA64LE` range instead of copied verbatim.
 #[inline]
 pub fn bgra64_to_u16(src: &[u16], dst: &mut [u16]) {
     let len = src.len().min(dst.len());
-    dst[..len].copy_from_slice(&src[..len]);
+    for i in 0..len {
+        dst[i] = ((src[i] as u32 * 32768 + 32767) / 65535) as u16;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bgra64_to_u16_scales_to_adobe_32768_white() {
+        let src = [0u16, 32768, 65535, 1000, 40000];
+        let mut dst = [0u16; 5];
+        bgra64_to_u16(&src, &mut dst);
+        assert_eq!(dst, [0, 16384, 32768, 500, 20000]);
+    }
+
+    #[test]
+    fn bgra64_to_u16_respects_shorter_dst() {
+        let src = [65535u16, 65535, 65535];
+        let mut dst = [7u16; 2];
+        bgra64_to_u16(&src, &mut dst);
+        assert_eq!(dst, [32768, 32768]);
+    }
 }

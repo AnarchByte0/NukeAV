@@ -25,6 +25,9 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     let requested_position = import_audio.position;
     let size = import_audio.size;
     let buffer = import_audio.buffer;
+    if size == 0 || buffer.is_null() {
+        return malUnknownError as prMALError;
+    }
 
     let mut audio = shared.audio.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -61,7 +64,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
             0
         };
 
-        crate::log_debug!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, audio.start_sample, audio.buffer[0].len());
+        crate::log_verbose!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, audio.start_sample, audio.buffer[0].len());
 
         av_seek_frame(
             ffmpeg.audio_format_ctx,
@@ -115,7 +118,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                             audio.start_sample = actual_start_sample;
                         }
                         audio.needs_first_pts = false;
-                        crate::log_debug!("[audio] first pts: actual_start={} requested={}", audio.start_sample, position);
+                        crate::log_verbose!("[audio] first pts: actual_start={} requested={}", audio.start_sample, position);
                     }
 
                     if audio.start_sample > position {
@@ -126,7 +129,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                             audio.buffer[ch] = zeros;
                         }
                         audio.start_sample = position;
-                        crate::log_debug!("[audio] gap padded: {} samples", gap);
+                        crate::log_verbose!("[audio] gap padded: {} samples", gap);
                     }
 
                     let nb_samples = (*frame).nb_samples;
@@ -138,9 +141,21 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
                     let mut resampled_channels = vec![vec![0.0f32; out_samples as usize]; num_channels];
 
+                    // Planar source planes: extended_data for >8 channels,
+                    // data[ch] fallback only within the 8-entry array.
+                    let frame_plane = |ch: usize| -> *const u8 {
+                        if !(*frame).extended_data.is_null() {
+                            *(*frame).extended_data.add(ch) as *const u8
+                        } else if ch < 8 {
+                            (*frame).data[ch] as *const u8
+                        } else {
+                            ptr::null()
+                        }
+                    };
+
                     if !ffmpeg.swr_ctx.is_null() {
                         let mut out_ptrs: Vec<*mut u8> = resampled_channels.iter_mut().map(|ch| ch.as_mut_ptr() as *mut u8).collect();
-                        let mut in_ptrs: Vec<*const u8> = (0..num_channels).map(|ch| (*frame).data[ch] as *const u8).collect();
+                        let mut in_ptrs: Vec<*const u8> = (0..num_channels).map(&frame_plane).collect();
 
                         let converted = swr_convert(
                             ffmpeg.swr_ctx,
@@ -157,7 +172,10 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                         }
                     } else if (*frame).format == AV_SAMPLE_FMT_FLTP {
                         for ch in 0..num_channels {
-                            let data_ptr = (*frame).data[ch] as *const f32;
+                            let data_ptr = frame_plane(ch) as *const f32;
+                            if data_ptr.is_null() {
+                                continue;
+                            }
                             let slice = core::slice::from_raw_parts(data_ptr, nb_samples as usize);
                             audio.buffer[ch].extend_from_slice(slice);
                         }
@@ -184,7 +202,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                 audio.buffer[ch].drain(0..skip);
             }
             audio.start_sample = position;
-            crate::log_debug!("[audio] realign: drained {} samples", skip);
+            crate::log_verbose!("[audio] realign: drained {} samples", skip);
         } else {
             crate::log_debug!("[audio] realign skipped: skip={} > buffer len={}", skip, audio.buffer[0].len());
         }
@@ -194,6 +212,9 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
     for ch in 0..host_channels {
         let dest = *buffer.add(ch);
+        if dest.is_null() {
+            continue;
+        }
         if copy_size > 0 {
             let src = &audio.buffer[ch][..copy_size];
             ptr::copy_nonoverlapping(src.as_ptr(), dest, copy_size);
@@ -212,7 +233,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         }
     }
     audio.start_sample += copy_size as i64;
-    crate::log_debug!("[audio] served: pos={} size={} copy={} short_fill={}", position, size, copy_size, copy_size < size as usize);
+    crate::log_verbose!("[audio] served: pos={} size={} copy={} short_fill={}", position, size, copy_size, copy_size < size as usize);
 
     malNoError as prMALError
 }
@@ -224,12 +245,18 @@ pub unsafe fn handle_get_peak_audio(file_ref: *mut c_void, param: *mut c_void) -
     }
     let peak_rec = &mut *peak_rec;
 
+    if peak_rec.inNumSampleFrames <= 0
+        || peak_rec.outMaxima.is_null()
+        || peak_rec.outMinima.is_null()
+    {
+        return malUnknownError as prMALError;
+    }
     let num_samples = peak_rec.inNumSampleFrames as usize;
     let Some(shared) = get_instance(file_ref) else {
         return malUnknownError as prMALError;
     };
 
-    let num_channels = {
+    let codec_channels = {
         let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         if !ffmpeg.audio_codec_ctx.is_null() {
             (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize
@@ -237,6 +264,9 @@ pub unsafe fn handle_get_peak_audio(file_ref: *mut c_void, param: *mut c_void) -
             2
         }
     };
+    // Never write past the channel arrays the host allocated for the
+    // channel count reported in imGetInfo8.
+    let num_channels = codec_channels.min(shared.audio_channels.max(0) as usize);
 
     for ch in 0..num_channels {
         let max_buf = *peak_rec.outMaxima.add(ch);

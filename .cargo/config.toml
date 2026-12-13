@@ -1,3 +1,3 @@
-[env]
-FFMPEG_LIBS_DIR = { value = "ffmpeg_sdk/lib", relative = true }
-FFMPEG_INCLUDE_DIR = { value = "ffmpeg_sdk/include", relative = true }
+# FFmpeg headers/libs are provisioned by build.rs via vcpkg (or the checked-in
+# bindings cache when SKIP_FFMPEG_BUILD=1). Do not hardcode local SDK paths
+# here; set FFMPEG_INCLUDE_DIR in the environment for manual overrides.

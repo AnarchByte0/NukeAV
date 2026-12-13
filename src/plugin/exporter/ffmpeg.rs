@@ -213,6 +213,7 @@ impl FFmpegEncoder {
                 1..=3 => Some(CString::new("mp4").unwrap()),
                 4..=6 => Some(CString::new("mov").unwrap()),
                 7 => Some(CString::new("webm").unwrap()),
+                8 => Some(CString::new("3gp").unwrap()), // multiplexer dropdown: 3GPP
                 _ => None,
             }
         };
@@ -378,7 +379,9 @@ impl FFmpegEncoder {
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = bitrate;
                 (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
-            } else if bitrate_mode == 1 { // CQP
+            } else if bitrate_mode == 1 { // CQP: no target bitrate
+                (*codec_ctx).bit_rate = 0;
+                (*codec_ctx).rc_max_rate = 0;
                 let qp_val = CString::new(qp_str.clone()).unwrap();
                 av_opt_set((*codec_ctx).priv_data, CString::new("qp").unwrap().as_ptr(), qp_val.as_ptr(), 0);
             } else if bitrate_mode == 2 { // VBR
@@ -459,6 +462,9 @@ impl FFmpegEncoder {
                 (*codec_ctx).rc_max_rate = bitrate;
                 (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
             } else if bitrate_mode == 1 || bitrate_mode == 3 {
+                // AMF CQP: no target bitrate (bit_rate was preset above).
+                (*codec_ctx).bit_rate = 0;
+                (*codec_ctx).rc_max_rate = 0;
                 let qp_val = CString::new(qp_str.clone()).unwrap();
                 av_opt_set((*codec_ctx).priv_data, CString::new("qp_i").unwrap().as_ptr(), qp_val.as_ptr(), 0);
                 av_opt_set((*codec_ctx).priv_data, CString::new("qp_p").unwrap().as_ptr(), qp_val.as_ptr(), 0);
@@ -489,6 +495,9 @@ impl FFmpegEncoder {
                 (*codec_ctx).rc_max_rate = max_bitrate;
                 (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
             } else {
+                // ICQ/CQP: no target bitrate (bit_rate was preset above).
+                (*codec_ctx).bit_rate = 0;
+                (*codec_ctx).rc_max_rate = 0;
                 // global_quality is an AVCodecContext option, not a private
                 // codec option (qsvenc reads avctx->global_quality).
                 (*codec_ctx).global_quality = gq_str.parse::<i32>().unwrap_or(25);
@@ -522,7 +531,19 @@ impl FFmpegEncoder {
                 } else {
                     (*codec_ctx).rc_max_rate = max_bitrate;
                 }
-            } else { // Constant Quality / QP
+            } else if bitrate_mode == 1 { // Pure Constant Quality / QP: no target bitrate
+                // libvpx VP8 rejects bit_rate==0 even with crf; keep a ceiling there.
+                if vcodec_name == "libvpx" {
+                    (*codec_ctx).bit_rate = if max_bitrate > 0 { max_bitrate } else { bitrate };
+                    (*codec_ctx).rc_max_rate = (*codec_ctx).bit_rate;
+                } else {
+                    (*codec_ctx).bit_rate = 0;
+                    (*codec_ctx).rc_max_rate = 0;
+                }
+                av_opt_set((*codec_ctx).priv_data, CString::new("crf").unwrap().as_ptr(), CString::new(crf_str.clone()).unwrap().as_ptr(), 0);
+            } else { // Constrained Quality: CRF with bitrate ceiling
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = max_bitrate;
                 av_opt_set((*codec_ctx).priv_data, CString::new("crf").unwrap().as_ptr(), CString::new(crf_str.clone()).unwrap().as_ptr(), 0);
             }
 
@@ -541,6 +562,15 @@ impl FFmpegEncoder {
                 && (vcodec_name.contains("libaom") || vcodec_name.contains("libvpx")) {
                     av_opt_set((*codec_ctx).priv_data, CString::new("cpu-used").unwrap().as_ptr(), CString::new(cpu_val).unwrap().as_ptr(), 0);
                 }
+
+            // Row-based multithreading (and AV1 tiling at >=720p) so
+            // multi-core CPUs actually encode at usable speeds.
+            if vcodec_name.contains("libvpx") || vcodec_name.contains("libaom") {
+                av_opt_set((*codec_ctx).priv_data, CString::new("row-mt").unwrap().as_ptr(), CString::new("1").unwrap().as_ptr(), 0);
+            }
+            if vcodec_name.contains("libaom") && (width as i64) * (height as i64) >= 1280 * 720 {
+                av_opt_set((*codec_ctx).priv_data, CString::new("tiles").unwrap().as_ptr(), CString::new("2x2").unwrap().as_ptr(), 0);
+            }
         }
 
         // Film grain
@@ -970,7 +1000,7 @@ impl FFmpegEncoder {
         } else {
             match container_choice {
                 2 | 5 => Some("hybrid_fragmented+empty_moov+default_base_moof+frag_keyframe+delay_moov"),
-                3 | 6 => Some("empty_moov+default_base_moof+frag_keyframe+delay_moov"),
+                3 | 6 => Some("hybrid_fragmented+empty_moov+default_base_moof+frag_keyframe+delay_moov"),
                 1 | 4 => Some("faststart"),
                 _ => None,
             }
@@ -1075,7 +1105,11 @@ impl FFmpegEncoder {
         let pkt = av_packet_alloc();
 
         let temp_bgra64 = if colorspace == 1 || colorspace == 2 {
-            vec![0u16; (width * height * 4) as usize]
+            let elems = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+                .ok_or_else(|| format!("Frame dimensions {}x{} too large for HDR buffer", width, height))?;
+            vec![0u16; elems]
         } else {
             Vec::new()
         };
@@ -1127,7 +1161,7 @@ impl FFmpegEncoder {
                 // The PPix row stride can be larger than width * 4 * sizeof(f32);
                 // convert row by row instead of treating the buffer as packed.
                 let row_f32 = (row_bytes / std::mem::size_of::<f32>())
-                    .min((width * 4) as usize);
+                    .min((width as usize).saturating_mul(4));
                 for row in 0..height as usize {
                     let src = core::slice::from_raw_parts(
                         bgra_data.as_ptr().add(row * row_bytes) as *const f32,
@@ -1142,8 +1176,8 @@ impl FFmpegEncoder {
                 }
 
                 // Flip vertically for HDR: point to start of last row and use negative stride
-                let stride = width * 8;
-                src_data[0] = self.temp_bgra64.as_ptr().add(((height - 1) * width * 4) as usize) as *const u8;
+                let stride = width.saturating_mul(8);
+                src_data[0] = self.temp_bgra64.as_ptr().add(((height - 1) as usize).saturating_mul(width as usize).saturating_mul(4)) as *const u8;
                 src_linesize[0] = -stride;
             } else {
                 // Flip vertically for SDR: point to start of last row and use negative stride
@@ -1318,11 +1352,26 @@ impl FFmpegEncoder {
 
     unsafe fn fill_audio_frame(&mut self, samples: usize) {
         let channels = self.audio_out_channels as usize;
+        // Planar planes live in extended_data for >8 channels; data[] only
+        // holds the first 8 pointers. Fall back to data[ch] when extended_data
+        // is absent and the channel index is in range.
+        let plane_ptr = |ch: usize| -> *mut u8 {
+            let frame = self.audio_frame;
+            if !(*frame).extended_data.is_null() {
+                *(*frame).extended_data.add(ch)
+            } else if ch < 8 {
+                (*frame).data[ch]
+            } else {
+                ptr::null_mut()
+            }
+        };
         match self.audio_sample_fmt {
             AV_SAMPLE_FMT_FLTP => {
                 for ch in 0..channels {
-                    let dest = (*self.audio_frame).data[ch] as *mut f32;
-                    ptr::copy_nonoverlapping(self.audio_buffer[ch].as_ptr(), dest, samples);
+                    let dest = plane_ptr(ch) as *mut f32;
+                    if !dest.is_null() {
+                        ptr::copy_nonoverlapping(self.audio_buffer[ch].as_ptr(), dest, samples);
+                    }
                 }
             }
             AV_SAMPLE_FMT_FLT => {
@@ -1344,7 +1393,10 @@ impl FFmpegEncoder {
             }
             AV_SAMPLE_FMT_S16P => {
                 for ch in 0..channels {
-                    let dest = (*self.audio_frame).data[ch] as *mut i16;
+                    let dest = plane_ptr(ch) as *mut i16;
+                    if dest.is_null() {
+                        continue;
+                    }
                     for i in 0..samples {
                         *dest.add(i) =
                             (self.audio_buffer[ch][i].clamp(-1.0, 1.0) * 32767.0) as i16;

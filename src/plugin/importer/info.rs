@@ -266,6 +266,10 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         aud_duration: file_info.audDuration,
     };
     if let Ok(mut guard) = cache.lock() {
+        // Bound cache growth for long sessions with many distinct files.
+        if guard.len() >= 1024 {
+            guard.clear();
+        }
         guard.insert(cache_key, metadata);
     }
 

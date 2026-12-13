@@ -2,6 +2,79 @@
 use std::os::raw::c_char;
 use crate::*;
 
+/// Read an int param with a fresh zeroed value struct; returns `default`
+/// when the suite has no getter or the lookup fails, so stale union bytes
+/// from a previous read can never leak into the result.
+pub(crate) unsafe fn get_int_param(
+    suite: &PrSDKExportParamSuite,
+    id: csSDK_uint32,
+    group: csSDK_int32,
+    key: &[u8],
+    default: i32,
+) -> i32 {
+    if let Some(get_param_value) = suite.GetParamValue {
+        let mut val: exParamValues = core::mem::zeroed();
+        if unsafe { get_param_value(id, group, key.as_ptr() as *const c_char, &mut val) } == 0 {
+            return val.value.__bindgen_anon_1.intValue;
+        }
+    }
+    default
+}
+
+/// Float counterpart of `get_int_param`.
+pub(crate) unsafe fn get_float_param(
+    suite: &PrSDKExportParamSuite,
+    id: csSDK_uint32,
+    group: csSDK_int32,
+    key: &[u8],
+    default: f64,
+) -> f64 {
+    if let Some(get_param_value) = suite.GetParamValue {
+        let mut val: exParamValues = core::mem::zeroed();
+        if unsafe { get_param_value(id, group, key.as_ptr() as *const c_char, &mut val) } == 0 {
+            return val.value.__bindgen_anon_1.floatValue;
+        }
+    }
+    default
+}
+
+/// Ticks/time counterpart of `get_int_param`.
+pub(crate) unsafe fn get_time_param(
+    suite: &PrSDKExportParamSuite,
+    id: csSDK_uint32,
+    group: csSDK_int32,
+    key: &[u8],
+    default: i64,
+) -> i64 {
+    if let Some(get_param_value) = suite.GetParamValue {
+        let mut val: exParamValues = core::mem::zeroed();
+        if unsafe { get_param_value(id, group, key.as_ptr() as *const c_char, &mut val) } == 0 {
+            return val.value.__bindgen_anon_1.timeValue;
+        }
+    }
+    default
+}
+
+/// Ratio counterpart of `get_int_param`.
+pub(crate) unsafe fn get_ratio_param(
+    suite: &PrSDKExportParamSuite,
+    id: csSDK_uint32,
+    group: csSDK_int32,
+    key: &[u8],
+    default: (i32, i32),
+) -> (i32, i32) {
+    if let Some(get_param_value) = suite.GetParamValue {
+        let mut val: exParamValues = core::mem::zeroed();
+        if unsafe { get_param_value(id, group, key.as_ptr() as *const c_char, &mut val) } == 0 {
+            return (
+                val.value.__bindgen_anon_1.ratioValue.numerator,
+                val.value.__bindgen_anon_1.ratioValue.denominator,
+            );
+        }
+    }
+    default
+}
+
 pub unsafe fn handle_query_output_settings(std_parms: *mut exportStdParms, param1: *mut c_void) -> prMALError {
     let qs = param1 as *mut exQueryOutputSettingsRec;
     if !qs.is_null() && !std_parms.is_null() {
@@ -22,50 +95,34 @@ pub unsafe fn handle_query_output_settings(std_parms: *mut exportStdParms, param
                     
                     if err == 0 && !param_suite_ptr.is_null() {
                         let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
-                        
-                        if let Some(get_param_value) = param_suite.GetParamValue {
-                            let mut val: exParamValues = core::mem::zeroed();
-                            
-                            if qs.inExportVideo != 0 {
-                                get_param_value(qs.exporterPluginID, 0, ADBEVideoWidth.as_ptr() as *const c_char, &mut val);
-                                qs.outVideoWidth = val.value.__bindgen_anon_1.intValue as _;
-                                
-                                get_param_value(qs.exporterPluginID, 0, ADBEVideoHeight.as_ptr() as *const c_char, &mut val);
-                                qs.outVideoHeight = val.value.__bindgen_anon_1.intValue as _;
-                                
-                                get_param_value(qs.exporterPluginID, 0, ADBEVideoFPS.as_ptr() as *const c_char, &mut val);
-                                qs.outVideoFrameRate = val.value.__bindgen_anon_1.timeValue;
-                                
-                                get_param_value(qs.exporterPluginID, 0, ADBEVideoAspect.as_ptr() as *const c_char, &mut val);
-                                qs.outVideoAspectNum = val.value.__bindgen_anon_1.ratioValue.numerator;
-                                qs.outVideoAspectDen = val.value.__bindgen_anon_1.ratioValue.denominator;
-                                
-                                get_param_value(qs.exporterPluginID, 0, ADBEVideoFieldType.as_ptr() as *const c_char, &mut val);
-                                qs.outVideoFieldType = val.value.__bindgen_anon_1.intValue as _;
-                            }
-                            
-                            let mut target_bitrate = 10.0;
-                            let mut audio_bitrate_choice = 1;
 
-                            if qs.inExportAudio != 0 {
-                                get_param_value(qs.exporterPluginID, 0, ADBEAudioRatePerSecond.as_ptr() as *const c_char, &mut val);
-                                qs.outAudioSampleRate = val.value.__bindgen_anon_1.floatValue;
-                                qs.outAudioSampleType = PrAudioSampleType_kPrAudioSampleType_32BitFloat;
-                                
-                                get_param_value(qs.exporterPluginID, 0, ADBEAudioNumChannels.as_ptr() as *const c_char, &mut val);
-                                qs.outAudioChannelType = val.value.__bindgen_anon_1.intValue as _;
-                            }
+                        if qs.inExportVideo != 0 {
+                            qs.outVideoWidth = get_int_param(param_suite, qs.exporterPluginID, 0, ADBEVideoWidth, 0) as _;
+                            qs.outVideoHeight = get_int_param(param_suite, qs.exporterPluginID, 0, ADBEVideoHeight, 0) as _;
+                            qs.outVideoFrameRate = get_time_param(param_suite, qs.exporterPluginID, 0, ADBEVideoFPS, 0);
+                            let (aspect_num, aspect_den) = get_ratio_param(param_suite, qs.exporterPluginID, 0, ADBEVideoAspect, (0, 0));
+                            qs.outVideoAspectNum = aspect_num;
+                            qs.outVideoAspectDen = aspect_den;
+                            qs.outVideoFieldType = get_int_param(param_suite, qs.exporterPluginID, 0, ADBEVideoFieldType, 0) as _;
+                        }
 
-                            // Always report the real bitrate: QP/CQ values are
-                            // quality settings, not a bitrate in Mbps.
-                            if qs.inExportVideo != 0
-                                && get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEVideoTargetBitrate.as_ptr() as *const c_char, &mut val) == 0 {
-                                    target_bitrate = val.value.__bindgen_anon_1.floatValue;
-                            }
-                            if qs.inExportAudio != 0
-                                && get_param_value(qs.exporterPluginID, qs.inMultiGroupIndex, ADBEAudioBitrate.as_ptr() as *const c_char, &mut val) == 0 {
-                                    audio_bitrate_choice = val.value.__bindgen_anon_1.intValue;
-                                }
+                        let mut target_bitrate = 10.0;
+                        let mut audio_bitrate_choice = 1;
+
+                        if qs.inExportAudio != 0 {
+                            qs.outAudioSampleRate = get_float_param(param_suite, qs.exporterPluginID, 0, ADBEAudioRatePerSecond, 0.0);
+                            qs.outAudioSampleType = PrAudioSampleType_kPrAudioSampleType_32BitFloat;
+                            qs.outAudioChannelType = get_int_param(param_suite, qs.exporterPluginID, 0, ADBEAudioNumChannels, 0) as _;
+                        }
+
+                        // Always report the real bitrate: QP/CQ values are
+                        // quality settings, not a bitrate in Mbps.
+                        if qs.inExportVideo != 0 {
+                            target_bitrate = get_float_param(param_suite, qs.exporterPluginID, qs.inMultiGroupIndex, ADBEVideoTargetBitrate, target_bitrate);
+                        }
+                        if qs.inExportAudio != 0 {
+                            audio_bitrate_choice = get_int_param(param_suite, qs.exporterPluginID, qs.inMultiGroupIndex, ADBEAudioBitrate, audio_bitrate_choice);
+                        }
 
                             let mut total_bitrate_bps = 0.0;
                             if qs.inExportVideo != 0 {
@@ -86,8 +143,7 @@ pub unsafe fn handle_query_output_settings(std_parms: *mut exportStdParms, param
                             // According to SDK: "return outBitratePerSecond in kbps (outBitratePerSecond = bitrate_bps / 1000)" or as SDK code shows: outputSettingsP->outBitratePerSecond = outputSettingsP->outBitratePerSecond * 8 / 1000 if it was calculated using bytes.
                             // If total_bitrate_bps is in bits per second, we just divide by 1000.0 to get kbps.
                             qs.outBitratePerSecond = (total_bitrate_bps / 1000.0) as u32;
-                        }
-                        
+
                         if let Some(release_suite) = basic_suite.ReleaseSuite {
                             release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                         }
@@ -126,19 +182,11 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
                 acquire_suite(kPrSDKExportParamSuite.as_ptr() as *const c_char, kPrSDKExportParamSuiteVersion as i32, &mut param_suite_ptr);
                 if !param_suite_ptr.is_null() {
                     let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
-                    let mut val: exParamValues = core::mem::zeroed();
-                    if let Some(get_param_value) = param_suite.GetParamValue {
-                        get_param_value(sr.exporterPluginID, 0, ADBEVideoWidth.as_ptr() as *const c_char, &mut val);
-                        width = val.value.__bindgen_anon_1.intValue;
-                        get_param_value(sr.exporterPluginID, 0, ADBEVideoHeight.as_ptr() as *const c_char, &mut val);
-                        height = val.value.__bindgen_anon_1.intValue;
-                        get_param_value(sr.exporterPluginID, 0, ADBEVideoFPS.as_ptr() as *const c_char, &mut val);
-                        fps_ticks = val.value.__bindgen_anon_1.timeValue;
-                        get_param_value(sr.exporterPluginID, 0, ADBEAudioRatePerSecond.as_ptr() as *const c_char, &mut val);
-                        sample_rate = val.value.__bindgen_anon_1.floatValue;
-                        get_param_value(sr.exporterPluginID, 0, ADBEAudioNumChannels.as_ptr() as *const c_char, &mut val);
-                        channels = val.value.__bindgen_anon_1.intValue as _;
-                    }
+                    width = get_int_param(param_suite, sr.exporterPluginID, 0, ADBEVideoWidth, width);
+                    height = get_int_param(param_suite, sr.exporterPluginID, 0, ADBEVideoHeight, height);
+                    fps_ticks = get_time_param(param_suite, sr.exporterPluginID, 0, ADBEVideoFPS, fps_ticks);
+                    sample_rate = get_float_param(param_suite, sr.exporterPluginID, 0, ADBEAudioRatePerSecond, sample_rate);
+                    channels = get_int_param(param_suite, sr.exporterPluginID, 0, ADBEAudioNumChannels, channels) as _;
                     if let Some(release_suite) = basic_suite.ReleaseSuite {
                         release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                     }
@@ -177,7 +225,15 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
         let rec = &mut *rec;
         let std_p = &*std_parms;
         
-        let mut container_val = 0; // default mp4
+        // Fallback matches the codec's default container (see
+        // params::default_container) when the param cannot be read.
+        let mut container_val = if rec.fileType == u32::from_be_bytes(*b"Nuk8")
+            || rec.fileType == u32::from_be_bytes(*b"Nuk9")
+        {
+            7 // webm
+        } else {
+            1 // mp4
+        };
         
         if let Some(get_basic_suite) = std_p.getSPBasicSuite {
             let basic_suite_ptr = get_basic_suite();
@@ -188,11 +244,7 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
                     acquire_suite(kPrSDKExportParamSuite.as_ptr() as *const c_char, kPrSDKExportParamSuiteVersion as i32, &mut param_suite_ptr);
                     if !param_suite_ptr.is_null() {
                         let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
-                        let mut val: exParamValues = core::mem::zeroed();
-                        if let Some(get_param_value) = param_suite.GetParamValue {
-                            get_param_value(rec.exporterPluginID, 0, b"ADBEVideoContainer\0".as_ptr() as *const c_char, &mut val);
-                            container_val = val.value.__bindgen_anon_1.intValue;
-                        }
+                        container_val = get_int_param(param_suite, rec.exporterPluginID, 0, b"ADBEVideoContainer\0", container_val);
                         if let Some(release_suite) = basic_suite.ReleaseSuite {
                             release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                         }
@@ -250,11 +302,7 @@ pub unsafe fn handle_query_export_color_space(std_parms: *mut exportStdParms, pa
                     acquire_suite(kPrSDKExportParamSuite.as_ptr() as *const c_char, kPrSDKExportParamSuiteVersion as i32, &mut param_suite_ptr);
                     if !param_suite_ptr.is_null() {
                         let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
-                        let mut val: exParamValues = core::mem::zeroed();
-                        if let Some(get_param_value) = param_suite.GetParamValue {
-                            get_param_value(rec.exporterPluginID, 0, b"NukeVideoColorSpace\0".as_ptr() as *const c_char, &mut val);
-                            colorspace_choice = val.value.__bindgen_anon_1.intValue;
-                        }
+                        colorspace_choice = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeVideoColorSpace\0", colorspace_choice);
                         if let Some(release_suite) = basic_suite.ReleaseSuite {
                             release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                         }
@@ -263,7 +311,7 @@ pub unsafe fn handle_query_export_color_space(std_parms: *mut exportStdParms, pa
             }
         }
         
-        rec.outExportColorSpace.outColorSpaceType = kPrSDKColorSpaceType_Undefined as PrSDKColorSpaceType;
+        rec.outExportColorSpace.outColorSpaceType = kPrSDKColorSpaceType_SEITags as PrSDKColorSpaceType;
         
         let mut primaries = 1;
         let mut transfer = 1;
@@ -291,4 +339,153 @@ pub unsafe fn handle_query_export_color_space(std_parms: *mut exportStdParms, pa
         rec.outExportColorSpace.outSEICodesRec.isSceneReferred = 0;
     }
     malNoError as prMALError
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OutputSettingsError {
+    IncompatibleVideoCodec,
+    InvalidPixelFormat,
+}
+
+/// Pure codec/container/colorspace validation for `exSelValidateOutputSettings`.
+///
+/// Mirrors the combinations `ffmpeg.rs` would reject at mux time (movenc
+/// bans VP8 in MP4/MOV and VP9/AV1 in QuickTime outside MP4 mode), plus the
+/// alpha restrictions of this pipeline: VP8 has no alpha plane here, and
+/// AV1 alpha is only offered by the libaom CPU encoder (`encoder_choice==1`).
+pub(crate) fn validate_codec_container(
+    file_type: u32,
+    container: i32,
+    colorspace: i32,
+    encoder_choice: i32,
+) -> Option<OutputSettingsError> {
+    let nuk_a = u32::from_be_bytes(*b"NukA");
+    let nuk_8 = u32::from_be_bytes(*b"Nuk8");
+    let nuk_9 = u32::from_be_bytes(*b"Nuk9");
+    let is_mov = matches!(container, 4..=6);
+    if file_type == nuk_8 {
+        if container != 0 && container != 7 {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+        if colorspace == 3 {
+            return Some(OutputSettingsError::InvalidPixelFormat);
+        }
+    } else if file_type == nuk_9 {
+        if is_mov {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+    } else if file_type == nuk_a {
+        if is_mov {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+        if colorspace == 3 && encoder_choice != 1 {
+            return Some(OutputSettingsError::InvalidPixelFormat);
+        }
+    }
+    None
+}
+
+pub unsafe fn handle_validate_output_settings(
+    std_parms: *mut exportStdParms,
+    param1: *mut c_void,
+) -> prMALError {
+    let rec = param1 as *mut exValidateOutputSettingsRec;
+    if rec.is_null() || std_parms.is_null() {
+        return malNoError as prMALError;
+    }
+    let rec = &*rec;
+    let std_parms = &*std_parms;
+    let file_type = rec.fileType;
+    let mut container = crate::exporter::params::default_container(file_type);
+    let mut colorspace = 0;
+    let mut encoder_choice = 0;
+
+    if let Some(get_basic_suite) = std_parms.getSPBasicSuite {
+        let basic_suite_ptr = get_basic_suite();
+        if !basic_suite_ptr.is_null() {
+            let basic_suite = &*(basic_suite_ptr as *const SPBasicSuite);
+            if let Some(acquire_suite) = basic_suite.AcquireSuite {
+                let mut param_suite_ptr: *const c_void = core::ptr::null();
+                acquire_suite(
+                    kPrSDKExportParamSuite.as_ptr() as *const c_char,
+                    kPrSDKExportParamSuiteVersion as i32,
+                    &mut param_suite_ptr,
+                );
+                if !param_suite_ptr.is_null() {
+                    let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
+                    container = get_int_param(param_suite, rec.exporterPluginID, 0, b"ADBEVideoContainer\0", container);
+                    colorspace = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeVideoColorSpace\0", colorspace);
+                    encoder_choice = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeAV1Encoder\0", encoder_choice);
+                    if let Some(release_suite) = basic_suite.ReleaseSuite {
+                        release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
+                    }
+                }
+            }
+        }
+    }
+
+    match validate_codec_container(file_type, container, colorspace, encoder_choice) {
+        Some(OutputSettingsError::IncompatibleVideoCodec) => {
+            PrExportReturnValue_exportReturn_IncompatibleVideoCodec as prMALError
+        }
+        Some(OutputSettingsError::InvalidPixelFormat) => {
+            PrExportReturnValue_exportReturn_ErrInvalidPixelFormat as prMALError
+        }
+        None => malNoError as prMALError,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ft(s: &[u8; 4]) -> u32 {
+        u32::from_be_bytes(*s)
+    }
+
+    #[test]
+    fn vp8_only_matroska_and_webm_containers() {
+        assert_eq!(validate_codec_container(ft(b"Nuk8"), 0, 0, 0), None);
+        assert_eq!(validate_codec_container(ft(b"Nuk8"), 7, 0, 0), None);
+        assert_eq!(
+            validate_codec_container(ft(b"Nuk8"), 1, 0, 0),
+            Some(OutputSettingsError::IncompatibleVideoCodec)
+        );
+        assert_eq!(
+            validate_codec_container(ft(b"Nuk8"), 4, 0, 0),
+            Some(OutputSettingsError::IncompatibleVideoCodec)
+        );
+    }
+
+    #[test]
+    fn vp9_and_av1_reject_mov_containers() {
+        for f in [ft(b"Nuk9"), ft(b"NukA")] {
+            for c in [4, 5, 6] {
+                assert_eq!(
+                    validate_codec_container(f, c, 0, 0),
+                    Some(OutputSettingsError::IncompatibleVideoCodec)
+                );
+            }
+            for c in [0, 1, 2, 3, 7] {
+                assert_eq!(validate_codec_container(f, c, 0, 0), None);
+            }
+        }
+    }
+
+    #[test]
+    fn alpha_colorspace_restrictions() {
+        // VP8: no alpha plane in this pipeline.
+        assert_eq!(
+            validate_codec_container(ft(b"Nuk8"), 7, 3, 0),
+            Some(OutputSettingsError::InvalidPixelFormat)
+        );
+        // AV1: alpha only via libaom CPU encoder (choice 1).
+        assert_eq!(
+            validate_codec_container(ft(b"NukA"), 1, 3, 0),
+            Some(OutputSettingsError::InvalidPixelFormat)
+        );
+        assert_eq!(validate_codec_container(ft(b"NukA"), 1, 3, 1), None);
+        // VP9: libvpx supports yuva420p alpha.
+        assert_eq!(validate_codec_container(ft(b"Nuk9"), 7, 3, 0), None);
+    }
 }

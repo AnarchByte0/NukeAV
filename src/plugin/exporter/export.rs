@@ -5,7 +5,7 @@ use crate::*;
 // Export format FourCC codes
 const FOURCC_AV1: u32 = u32::from_be_bytes(*b"NukA");
 const FOURCC_VP9: u32 = u32::from_be_bytes(*b"Nuk9");
-const FOURCC_VP8: u32 = u32::from_be_bytes(*b"NukP"); // Default fallback
+const FOURCC_VP8: u32 = u32::from_be_bytes(*b"Nuk8"); // Default fallback (must match startup.rs)
 const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
 const MULTIPASS_HARDWARE_PASSES: i32 = 1;
 
@@ -152,8 +152,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let file_suite = &*(file_suite_ptr as *const PrSDKExportFileSuite);
                             let ppix_suite = &*(ppix_suite_ptr as *const PrSDKPPixSuite);
                             
-                            // Get Parameters for FFmpeg
-                            let mut val: exParamValues = core::mem::zeroed();
+                            // Get Parameters for FFmpeg (read via query:: helpers,
+                            // each with a fresh zeroed value struct)
                             let codec_choice = if export_rec.fileType == FOURCC_AV1 {
                                 0 // AV1
                             } else if export_rec.fileType == FOURCC_VP9 {
@@ -167,7 +167,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut par_num = 1;
                             let mut par_den = 1;
                             let mut target_bitrate = 10.0;
-                            let mut quality = 30.0; // sane fallback for QP/CQ modes
+                            let quality: f64; // assigned from QP/CQ params below
                             let mut sample_rate = 48000.0;
                             let mut channels = 2; // stereo
                             let mut container_choice = -1; // unknown: infer muxer from the filename extension
@@ -186,38 +186,32 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             
                             let mut preset = 4;
                             let mut tuning = 0;
-                            let mut multipass = 1;
+                            let mut multipass = 0;
                             let mut lookahead = true;
                             let mut spatial_aq = true;
                             let mut bframes = 2;
                             let mut bframe_ref = 0;
 
-                            if let Some(get_param_value) = param_suite.GetParamValue {
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeAV1Encoder\0".as_ptr() as *const c_char, &mut val);
-                                encoder_choice = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoWidth.as_ptr() as *const c_char, &mut val);
-                                width = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoHeight.as_ptr() as *const c_char, &mut val);
-                                height = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoAspect.as_ptr() as *const c_char, &mut val);
-                                let ratio = val.value.__bindgen_anon_1.ratioValue;
-                                if ratio.numerator > 0 && ratio.denominator > 0 {
-                                    par_num = ratio.numerator;
-                                    par_den = ratio.denominator;
+                            {
+                                use crate::exporter::query::{get_float_param, get_int_param, get_ratio_param};
+                                let pid = export_rec.exporterPluginID;
+                                encoder_choice = get_int_param(param_suite, pid, 0, b"NukeAV1Encoder\0", encoder_choice);
+                                width = get_int_param(param_suite, pid, 0, ADBEVideoWidth, width);
+                                height = get_int_param(param_suite, pid, 0, ADBEVideoHeight, height);
+                                let (ratio_num, ratio_den) = get_ratio_param(param_suite, pid, 0, ADBEVideoAspect, (par_num, par_den));
+                                if ratio_num > 0 && ratio_den > 0 {
+                                    par_num = ratio_num;
+                                    par_den = ratio_den;
                                 }
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoBitrateEncoding.as_ptr() as *const c_char, &mut val);
-                                bitrate_mode = val.value.__bindgen_anon_1.intValue;
+                                bitrate_mode = get_int_param(param_suite, pid, 0, ADBEVideoBitrateEncoding, bitrate_mode);
 
                                 // The bitrate is a bitrate even when QP/CQ rate
                                 // control is active; QP/CQ values are separate
                                 // parameters and must not be read as Mbps.
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoTargetBitrate.as_ptr() as *const c_char, &mut val);
-                                target_bitrate = val.value.__bindgen_anon_1.floatValue;
+                                target_bitrate = get_float_param(param_suite, pid, 0, ADBEVideoTargetBitrate, target_bitrate);
 
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoConstantQP\0".as_ptr() as *const c_char, &mut val);
-                                let constant_qp = val.value.__bindgen_anon_1.floatValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoTargetQuality\0".as_ptr() as *const c_char, &mut val);
-                                let target_quality = val.value.__bindgen_anon_1.floatValue;
+                                let constant_qp = get_float_param(param_suite, pid, 0, b"NukeVideoConstantQP\0", 0.0);
+                                let target_quality = get_float_param(param_suite, pid, 0, b"NukeVideoTargetQuality\0", 0.0);
                                 quality = if bitrate_mode == 1 {
                                     constant_qp
                                 } else if bitrate_mode == 3 {
@@ -226,65 +220,45 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                     0.0
                                 };
 
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEVideoMaxBitrate.as_ptr() as *const c_char, &mut val);
-                                max_bitrate = val.value.__bindgen_anon_1.floatValue;
+                                max_bitrate = get_float_param(param_suite, pid, 0, ADBEVideoMaxBitrate, max_bitrate);
 
                                 // Read OBS options
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukePreset\0".as_ptr() as *const c_char, &mut val);
-                                preset = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeTuning\0".as_ptr() as *const c_char, &mut val);
-                                tuning = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeMultipass\0".as_ptr() as *const c_char, &mut val);
-                                multipass = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeLookAhead\0".as_ptr() as *const c_char, &mut val);
-                                lookahead = val.value.__bindgen_anon_1.intValue != 0;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeAdaptiveQuant\0".as_ptr() as *const c_char, &mut val);
-                                spatial_aq = val.value.__bindgen_anon_1.intValue != 0;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeBFrames\0".as_ptr() as *const c_char, &mut val);
-                                bframes = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeBFrameRef\0".as_ptr() as *const c_char, &mut val);
-                                bframe_ref = val.value.__bindgen_anon_1.intValue;
-                                
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEAudioRatePerSecond.as_ptr() as *const c_char, &mut val);
-                                sample_rate = val.value.__bindgen_anon_1.floatValue;
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEAudioNumChannels.as_ptr() as *const c_char, &mut val);
-                                channels = channel_count_from_type(val.value.__bindgen_anon_1.intValue);
-                                get_param_value(export_rec.exporterPluginID, 0, ADBEAudioBitrate.as_ptr() as *const c_char, &mut val);
-                                audio_bitrate_choice = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeAudioCodec\0".as_ptr() as *const c_char, &mut val);
-                                audio_codec_choice = val.value.__bindgen_anon_1.intValue;
+                                preset = get_int_param(param_suite, pid, 0, b"NukePreset\0", preset);
+                                tuning = get_int_param(param_suite, pid, 0, b"NukeTuning\0", tuning);
+                                multipass = get_int_param(param_suite, pid, 0, b"NukeMultipass\0", multipass);
+                                lookahead = get_int_param(param_suite, pid, 0, b"NukeLookAhead\0", if lookahead { 1 } else { 0 }) != 0;
+                                spatial_aq = get_int_param(param_suite, pid, 0, b"NukeAdaptiveQuant\0", if spatial_aq { 1 } else { 0 }) != 0;
+                                bframes = get_int_param(param_suite, pid, 0, b"NukeBFrames\0", bframes);
+                                bframe_ref = get_int_param(param_suite, pid, 0, b"NukeBFrameRef\0", bframe_ref);
 
-                                if get_param_value(export_rec.exporterPluginID, 0, b"ADBEVideoContainer\0".as_ptr() as *const c_char, &mut val) == 0 {
-                                    container_choice = val.value.__bindgen_anon_1.intValue;
+                                sample_rate = get_float_param(param_suite, pid, 0, ADBEAudioRatePerSecond, sample_rate);
+                                channels = channel_count_from_type(get_int_param(param_suite, pid, 0, ADBEAudioNumChannels, channels));
+                                audio_bitrate_choice = get_int_param(param_suite, pid, 0, ADBEAudioBitrate, audio_bitrate_choice);
+                                audio_codec_choice = get_int_param(param_suite, pid, 0, b"NukeAudioCodec\0", audio_codec_choice);
+
+                                container_choice = get_int_param(param_suite, pid, 0, b"ADBEVideoContainer\0", container_choice);
+                                multiplexer_choice = get_int_param(param_suite, pid, 0, b"ADBEExporterMultiplexerDropdown\0", multiplexer_choice);
+                                colorspace = get_int_param(param_suite, pid, 0, b"NukeVideoColorSpace\0", colorspace);
+
+                                let mut flags_val: exParamValues = core::mem::zeroed();
+                                if let Some(get_param_value) = param_suite.GetParamValue
+                                    && get_param_value(pid, 0, b"NukeCustomFFmpegFlags\0".as_ptr() as *const c_char, &mut flags_val) == 0
+                                {
+                                    custom_flags = crate::utils::get_utf16_string(core::ptr::addr_of!(flags_val.paramString) as *const _);
                                 }
-                                get_param_value(export_rec.exporterPluginID, 0, b"ADBEExporterMultiplexerDropdown\0".as_ptr() as *const c_char, &mut val);
-                                multiplexer_choice = val.value.__bindgen_anon_1.intValue;
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoColorSpace\0".as_ptr() as *const c_char, &mut val);
-                                colorspace = val.value.__bindgen_anon_1.intValue;
-                                
-                                get_param_value(export_rec.exporterPluginID, 0, b"NukeCustomFFmpegFlags\0".as_ptr() as *const c_char, &mut val);
-                                custom_flags = crate::utils::get_utf16_string(core::ptr::addr_of!(val.paramString) as *const _);
 
                                 // Codec-specific parameters
                                 if codec_choice == 0 { // AV1
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeAV1KeyFrame\0".as_ptr() as *const c_char, &mut val);
-                                    gop_size = val.value.__bindgen_anon_1.floatValue as i32;
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeAV1Profile\0".as_ptr() as *const c_char, &mut val);
-                                    profile = val.value.__bindgen_anon_1.intValue;
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeAV1Level\0".as_ptr() as *const c_char, &mut val);
-                                    level = val.value.__bindgen_anon_1.intValue;
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeAV1Tier\0".as_ptr() as *const c_char, &mut val);
-                                    tier = val.value.__bindgen_anon_1.intValue;
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeVideoFilmGrain\0".as_ptr() as *const c_char, &mut val);
-                                    film_grain = val.value.__bindgen_anon_1.floatValue;
+                                    gop_size = get_float_param(param_suite, pid, 0, b"NukeAV1KeyFrame\0", gop_size as f64) as i32;
+                                    profile = get_int_param(param_suite, pid, 0, b"NukeAV1Profile\0", profile);
+                                    level = get_int_param(param_suite, pid, 0, b"NukeAV1Level\0", level);
+                                    tier = get_int_param(param_suite, pid, 0, b"NukeAV1Tier\0", tier);
+                                    film_grain = get_float_param(param_suite, pid, 0, b"NukeVideoFilmGrain\0", film_grain);
                                 } else if codec_choice == 1 { // VP9
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeVP9KeyFrame\0".as_ptr() as *const c_char, &mut val);
-                                    gop_size = val.value.__bindgen_anon_1.floatValue as i32;
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeVP9Profile\0".as_ptr() as *const c_char, &mut val);
-                                    profile = val.value.__bindgen_anon_1.intValue;
+                                    gop_size = get_float_param(param_suite, pid, 0, b"NukeVP9KeyFrame\0", gop_size as f64) as i32;
+                                    profile = get_int_param(param_suite, pid, 0, b"NukeVP9Profile\0", profile);
                                 } else if codec_choice == 2 { // VP8
-                                    get_param_value(export_rec.exporterPluginID, 0, b"NukeVP8KeyFrame\0".as_ptr() as *const c_char, &mut val);
-                                    gop_size = val.value.__bindgen_anon_1.floatValue as i32;
+                                    gop_size = get_float_param(param_suite, pid, 0, b"NukeVP8KeyFrame\0", gop_size as f64) as i32;
                                 }
                             }
                             
@@ -309,14 +283,27 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                  (0, 2) => &["av1_nvenc"],  // Nvidia
                                  (0, 3) => &["av1_amf"],    // AMD
                                  (0, 4) => &["av1_qsv"],    // Intel
-                                 (1, 0) => &["vp9_nvenc", "vp9_qsv", "libvpx-vp9"],
+                                 // No vp9_nvenc/vp9_qsv encoders are built (not in
+                                 // minimal_flags); hardware choices fall back to CPU.
+                                 (1, 0) => &["libvpx-vp9"],
                                  (1, 1) => &["libvpx-vp9"], // CPU
-                                 (1, 2) => &["vp9_nvenc"],  // Nvidia
+                                 (1, 2) => &["libvpx-vp9"], // Nvidia (fallback to CPU: no vp9_nvenc built)
                                  (1, 3) => &["libvpx-vp9"], // AMD (fallback to CPU if AMF VP9 is unavailable)
-                                 (1, 4) => &["vp9_qsv"],    // Intel
+                                 (1, 4) => &["libvpx-vp9"], // Intel (fallback to CPU: vp9_qsv not built)
                                  (2, _) => &["libvpx"],     // VP8
                                  _ => &["libaom-av1"],
                              };
+
+                            // Multiplexer dropdown: 0=MP4 (container choice as-is),
+                            // 1=3GPP (3gp muxer for MP4-family containers, sentinel 8),
+                            // 2=None (raw video stream, audio suppressed below).
+                            let effective_container = if multiplexer_choice == 1
+                                && matches!(container_choice, 1..=3)
+                            {
+                                8
+                            } else {
+                                container_choice
+                            };
 
                             // WebM only accepts Vorbis/Opus audio.
                             let audio_codec = if container_choice == 7 {
@@ -433,6 +420,13 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                         let mut pass_num = 1;
 
                                         while pass_num <= total_passes && export_error.is_none() {
+                                            // Never start pass 2 with empty statistics:
+                                            // encoders reject PASS2 without stats_in.
+                                            if pass_num == 2 && stats_in_buffer.is_empty() {
+                                                crate::log_debug!("Export error: second pass requested but first-pass encoder statistics are empty");
+                                                export_error = Some(PrExportReturnValue_exportReturn_ErrVideoEncoder as prMALError);
+                                                break;
+                                            }
                                             let current_stats_in = if pass_num == 2 { Some(stats_in_buffer.as_slice()) } else { None };
                                             let mut encoder_result: Result<crate::exporter::ffmpeg::FFmpegEncoder, String> = Err("No video encoder candidates".into());
 
@@ -473,7 +467,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         spatial_aq,
                                                         bframes,
                                                         bframe_ref,
-                                                        container_choice,
+                                                        effective_container,
                                                         film_grain,
                                                         &custom_flags,
                                                         encoder_pass,
@@ -529,7 +523,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     spatial_aq,
                                                     bframes,
                                                     bframe_ref,
-                                                    container_choice,
+                                                    effective_container,
                                                     film_grain,
                                                     &custom_flags,
                                                     pass_num,
@@ -667,10 +661,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 // reinterpreting bytes as f32.
                                                                 let (frame_ptr, frame_len, frame_row_bytes) = if wants_hdr
                                                                     && actual_format == PrPixelFormat_PrPixelFormat_BGRA_4444_8u
-                                                                    && row_bytes as usize >= (width * 4) as usize
+                                                                    && row_bytes as usize >= (width as usize).saturating_mul(4)
                                                                 {
-                                                                    let row_elems = (width * 4) as usize;
-                                                                    hdr_f32_buffer.resize(height as usize * row_elems, 0.0);
+                                                                    let row_elems = (width as usize).saturating_mul(4);
+                                                                    hdr_f32_buffer.resize((height as usize).saturating_mul(row_elems), 0.0);
                                                                     for row in 0..height as usize {
                                                                         let src_start = row * row_bytes as usize;
                                                                         let src = &pixel_slice[src_start..src_start + row_elems];
@@ -696,7 +690,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 }
 
                                                                 if let Some(suite) = progress_suite {
-                                                                    let progress_val = (frame_index as f32 / total_frames as f32).clamp(0.0, 1.0);
+                                                                    let pass_fraction = (frame_index as f32 / total_frames as f32).clamp(0.0, 1.0);
+                                                                    let progress_val = if total_passes == 2 {
+                                                                        (((pass_num - 1) as f32 + pass_fraction) / 2.0).clamp(0.0, 1.0)
+                                                                    } else {
+                                                                        pass_fraction
+                                                                    };
                                                                     
                                                                     // Estimate file size
                                                                     let current_bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
@@ -743,12 +742,25 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                     let est_size_str = format_size(est_bytes);
                                                                     
                                                                     // Avoid \n since Premiere's progress box is single-line and clips/ignores newlines
-                                                                    let progress_str = format!(
-                                                                        "Rem: {} | Size: {} (Est: {})",
-                                                                        remaining_str,
-                                                                        cur_size_str,
-                                                                        est_size_str
-                                                                    );
+                                                                    let progress_str = if total_passes == 2 && pass_num == 1 {
+                                                                        // Analysis pass writes to the null muxer: no output file
+                                                                        // exists yet, so size estimates would be misleading.
+                                                                        format!("Pass 1/2 | Rem: {} | Analyzing...", remaining_str)
+                                                                    } else if total_passes == 2 {
+                                                                        format!(
+                                                                            "Pass 2/2 | Rem: {} | Size: {} (Est: {})",
+                                                                            remaining_str,
+                                                                            cur_size_str,
+                                                                            est_size_str
+                                                                        )
+                                                                    } else {
+                                                                        format!(
+                                                                            "Rem: {} | Size: {} (Est: {})",
+                                                                            remaining_str,
+                                                                            cur_size_str,
+                                                                            est_size_str
+                                                                        )
+                                                                    };
                                                                     
                                                                     let mut progress_utf16 = [0u16; 256];
                                                                     crate::str_to_utf16(&progress_str, progress_utf16.as_mut_ptr(), 256);

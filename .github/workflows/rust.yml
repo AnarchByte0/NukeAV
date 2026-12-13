@@ -16,7 +16,7 @@ env:
   # resurrects stale/incomplete vcpkg trees on cache miss. Without the
   # env override, build.rs clones into OUT_DIR/vcpkg and the cache below
   # would never hit.
-  VCPKG_ROOT: ${{ github.workspace }}/vcpkg
+  VCPKG_ROOT: ${{ github.workspace }}/.vcpkg
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
   SKIP_FFMPEG_UPDATE: "1"
   # Bump when you want to rebuild FFmpeg from scratch (v3 = FFmpeg 9.1)
@@ -38,16 +38,14 @@ jobs:
       uses: actions/cache@v5
       with:
         path: |
-          vcpkg
+          .vcpkg
         key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
       uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
-        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
-        restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-
+        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -63,7 +61,8 @@ jobs:
         mkdir -p sdk
         if [ -n "$ADOBE_SDK_URL" ]; then
           echo "Downloading Adobe SDK from secrets..."
-          curl -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          unzip -tq sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Windows.zip"
         else
           echo "No ADOBE_SDK_URL secret provided. Checking if SDK zip is cached or present..."
@@ -111,16 +110,14 @@ jobs:
       uses: actions/cache@v5
       with:
         path: |
-          vcpkg
+          .vcpkg
         key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Cache vcpkg binary cache
       uses: actions/cache@v5
       with:
         path: ${{ github.workspace }}/vcpkg-cache
-        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}
-        restore-keys: |
-          ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-
+        key: ${{ runner.os }}-${{ runner.arch }}-vcpkg-binaries-${{ env.VCPKG_CACHE_VERSION }}-${{ hashFiles('build.rs') }}
 
     - name: Set up Rust toolchain
       uses: dtolnay/rust-toolchain@stable
@@ -144,7 +141,8 @@ jobs:
         mkdir -p sdk
         if [ -n "$ADOBE_SDK_URL" ]; then
           echo "Downloading Adobe SDK from secrets..."
-          curl -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          curl --fail --retry 3 --retry-delay 2 -L -o sdk/SDK.zip "$ADOBE_SDK_URL"
+          unzip -tq sdk/SDK.zip > /dev/null || { echo "ERROR: downloaded SDK archive is not a valid zip."; exit 1; }
           mv sdk/SDK.zip "sdk/Premiere Pro 26.0 C++ SDK Mac.zip"
         else
           echo "No ADOBE_SDK_URL secret provided. Checking if cached SDK is present..."
