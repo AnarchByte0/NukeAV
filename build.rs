@@ -446,6 +446,7 @@ fn main() {
         }
     }
 
+    println!("cargo:rustc-check-cfg=cfg(ffmpeg_fallback_bindings)");
     println!("cargo:rerun-if-changed=src/ffi/wrapper.hpp");
     println!("cargo:rerun-if-changed=src/ffi/ffmpeg_bindings_cache.rs");
     for var in [
@@ -785,6 +786,10 @@ fn main() {
     match ffmpeg_include_dir(&vcpkg_dir, triplet, skip_ffmpeg_build) {
         Some(include_dir) => generate_ffmpeg_bindings(&include_dir, &out_dir),
         None if skip_ffmpeg_build => {
+            // The checked-in cache is Windows-generated (va_list = *mut c_char
+            // and no __va_list_tag type), so crate code must not use SysV
+            // va_list types when these fallback bindings are in effect.
+            println!("cargo:rustc-cfg=ffmpeg_fallback_bindings");
             let fallback = PathBuf::from(&manifest_dir)
                 .join("src")
                 .join("ffi")

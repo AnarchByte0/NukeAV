@@ -13,9 +13,13 @@ static FFMPEG_LOG_ONCE: Once = Once::new();
 // an array type on SysV x86_64 (macOS/Linux), while the actual FFmpeg
 // function signatures decay it to a pointer there. Match the signature
 // parameter type per platform instead of naming the alias directly.
-#[cfg(any(windows, target_arch = "aarch64"))]
+#[cfg(any(windows, target_arch = "aarch64", ffmpeg_fallback_bindings))]
 type FfmpegVaList = va_list;
-#[cfg(all(not(windows), not(target_arch = "aarch64")))]
+#[cfg(all(
+    not(windows),
+    not(target_arch = "aarch64"),
+    not(ffmpeg_fallback_bindings)
+))]
 type FfmpegVaList = *mut __va_list_tag;
 
 unsafe extern "C" fn ffmpeg_log_callback(
