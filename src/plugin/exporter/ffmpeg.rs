@@ -9,11 +9,20 @@ static FFMPEG_LOG_ONCE: Once = Once::new();
 /// Forward FFmpeg warnings/errors (level <= AV_LOG_WARNING) into the plugin
 /// log. Without this, movenc/encoder warnings are discarded inside Premiere,
 /// which is how the fragmented-MP4 export failures went unnoticed.
+// bindgen's `va_list` alias is a pointer on Windows/MSVC and aarch64, but
+// an array type on SysV x86_64 (macOS/Linux), while the actual FFmpeg
+// function signatures decay it to a pointer there. Match the signature
+// parameter type per platform instead of naming the alias directly.
+#[cfg(any(windows, target_arch = "aarch64"))]
+type FfmpegVaList = va_list;
+#[cfg(all(not(windows), not(target_arch = "aarch64")))]
+type FfmpegVaList = *mut __va_list_tag;
+
 unsafe extern "C" fn ffmpeg_log_callback(
     ptr: *mut c_void,
     level: c_int,
     fmt: *const c_char,
-    vl: va_list,
+    vl: FfmpegVaList,
 ) {
     if level > AV_LOG_WARNING as c_int {
         return;
