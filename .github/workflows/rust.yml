@@ -18,7 +18,10 @@ env:
   VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/vcpkg-cache
   SKIP_FFMPEG_UPDATE: "1"
   # Bump when you want to rebuild FFmpeg from scratch (v3 = FFmpeg 9.1)
-  VCPKG_CACHE_VERSION: "v3"
+  # v4: v3 cache saved without installed FFmpeg headers for the
+  # build.rs-hashed key, so Windows/arm64 jobs restored an incomplete
+  # vcpkg tree and panicked in build.rs ("FFmpeg headers not found").
+  VCPKG_CACHE_VERSION: "v4"
 
 jobs:
   build-windows:
