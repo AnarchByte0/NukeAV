@@ -74,10 +74,13 @@ macro_rules! log_debug {
     // the end of the enclosing function, and a second log_debug! call in the
     // same function would deadlock on the non-reentrant std::sync::Mutex.
     ($($arg:tt)*) => {{
+        // Format BEFORE taking the lock: formatting may be slow or call
+        // back into logging, and must never run while holding the mutex.
+        let mut bytes = format!($($arg)*).into_bytes();
+        bytes.push(b'\n');
         let mut guard = $crate::get_log_file();
         if let Some(file) = guard.as_mut() {
-            let _ = std::io::Write::write_all(file, format!($($arg)*).as_bytes());
-            let _ = std::io::Write::write_all(file, b"\n");
+            let _ = std::io::Write::write_all(file, &bytes);
         }
     }};
 }
@@ -133,7 +136,9 @@ pub unsafe extern "C" fn xImportEntry(
     match result {
         Ok(res) => res,
         Err(_) => {
-            log_debug!("xImportEntry PANICKED for selector = {}", selector);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log_debug!("xImportEntry PANICKED for selector = {}", selector);
+            }));
             malUnknownError as prMALError
         }
     }
@@ -172,7 +177,9 @@ pub unsafe extern "C" fn xSDKExport(
     match result {
         Ok(res) => res,
         Err(_) => {
-            log_debug!("xSDKExport PANICKED for selector = {}", selector);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                log_debug!("xSDKExport PANICKED for selector = {}", selector);
+            }));
             malUnknownError as prMALError
         }
     }

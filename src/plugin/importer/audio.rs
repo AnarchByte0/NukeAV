@@ -25,7 +25,11 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     let requested_position = import_audio.position;
     let size = import_audio.size;
     let buffer = import_audio.buffer;
-    if size == 0 || buffer.is_null() {
+    // `size` is unsigned in the SDK struct: a negative host value would
+    // wrap to a huge length and the zero-fill below would overrun the
+    // host buffer. Reject zero and implausibly large requests.
+    const MAX_AUDIO_REQUEST_SAMPLES: u32 = 16_777_216;
+    if size == 0 || size > MAX_AUDIO_REQUEST_SAMPLES || buffer.is_null() {
         return malUnknownError as prMALError;
     }
 
@@ -40,7 +44,11 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     };
 
     let in_channels = (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize;
-    let num_channels = crate::utils::importer::output_channels(in_channels as i32);
+    let num_channels = if shared.prefs.audio_passthrough {
+        in_channels
+    } else {
+        crate::utils::importer::output_channels(in_channels as i32)
+    };
     if num_channels == 0 || audio.buffer.is_empty() || buffer.is_null() {
         return malUnknownError as prMALError;
     }
@@ -49,30 +57,41 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     let host_channels = (shared.audio_channels.max(0) as usize)
         .min(num_channels)
         .min(audio.buffer.len());
+    let num_channels = num_channels.min(audio.buffer.len());
 
-    // Check if we need to seek
+    // Check if we need to seek (use the shortest channel as the bound so
+    // divergent channel lengths can never cause an out-of-range drain).
+    let min_buffer_len = audio.buffer[..num_channels]
+        .iter()
+        .map(|c| c.len())
+        .min()
+        .unwrap_or(0) as i64;
     let in_buffer_range = position >= audio.start_sample
-        && position < audio.start_sample + audio.buffer[0].len() as i64;
+        && position < audio.start_sample.saturating_add(min_buffer_len);
 
     if !in_buffer_range {
         let audio_stream = *(*ffmpeg.audio_format_ctx).streams.add(shared.audio_stream_idx as usize);
         let time_base = (*audio_stream).time_base;
         let sample_rate = (*ffmpeg.audio_codec_ctx).sample_rate as i64;
 
-        let target_pts = if time_base.num > 0 && sample_rate > 0 {
-            (position * time_base.den as i64) / (sample_rate * time_base.num as i64)
+        let target_pts = if time_base.num > 0 && time_base.den > 0 && sample_rate > 0 {
+            (position as i128 * time_base.den as i128
+                / (sample_rate as i128 * time_base.num as i128)) as i64
         } else {
             0
         };
 
         crate::log_verbose!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, audio.start_sample, audio.buffer[0].len());
 
-        av_seek_frame(
+        let seek_res = av_seek_frame(
             ffmpeg.audio_format_ctx,
             shared.audio_stream_idx,
             target_pts,
             (AVSEEK_FLAG_BACKWARD | AVSEEK_FLAG_ANY) as i32,
         );
+        if seek_res < 0 {
+            crate::log_debug!("[audio] seek to pts {} failed: {}", target_pts, seek_res);
+        }
         avcodec_flush_buffers(ffmpeg.audio_codec_ctx);
 
         for ch in 0..num_channels {
@@ -98,13 +117,14 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     // samples: when the first decoded PTS rewinds audio_buffer_start_sample
     // below position (AVSEEK_FLAG_BACKWARD lands early), the buffer needs
     // extra content before anything maps onto the requested range.
-    while (audio.start_sample + audio.buffer[0].len() as i64) < (position + size as i64) {
+    while audio.start_sample.saturating_add(audio.buffer[0].len() as i64) < position.saturating_add(size as i64) {
         if av_read_frame(ffmpeg.audio_format_ctx, ffmpeg.audio_packet) < 0 {
             break;
         }
 
-        if (*ffmpeg.audio_packet).stream_index == shared.audio_stream_idx
-            && avcodec_send_packet(ffmpeg.audio_codec_ctx, ffmpeg.audio_packet) == 0 {
+        if (*ffmpeg.audio_packet).stream_index == shared.audio_stream_idx {
+            let mut send_res = avcodec_send_packet(ffmpeg.audio_codec_ctx, ffmpeg.audio_packet);
+            loop {
                 while avcodec_receive_frame(ffmpeg.audio_codec_ctx, ffmpeg.audio_frame) == 0 {
                     let frame = ffmpeg.audio_frame;
 
@@ -114,11 +134,12 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                         } else {
                             (*frame).best_effort_timestamp
                         };
-                        if pts != AV_NOPTS_VALUE && time_base.den > 0 && sample_rate > 0 {
-                            let actual_start_sample = (pts * sample_rate * time_base.num as i64) / time_base.den as i64;
+                        if pts != AV_NOPTS_VALUE && time_base.den > 0 && time_base.num > 0 && sample_rate > 0 {
+                            let actual_start_sample = (pts as i128 * sample_rate as i128
+                                * time_base.num as i128 / time_base.den as i128) as i64;
                             audio.start_sample = actual_start_sample;
+                            audio.needs_first_pts = false;
                         }
-                        audio.needs_first_pts = false;
                         crate::log_verbose!("[audio] first pts: actual_start={} requested={}", audio.start_sample, position);
                     }
 
@@ -195,7 +216,18 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                         return malUnknownError as prMALError;
                     }
                 }
+                if send_res == 0 {
+                    break;
+                }
+                // Decoder was full (EAGAIN) or send failed: queued frames
+                // are drained above, so retry this packet once before
+                // dropping it instead of losing it silently.
+                send_res = avcodec_send_packet(ffmpeg.audio_codec_ctx, ffmpeg.audio_packet);
+                if send_res != 0 {
+                    break;
+                }
             }
+        }
         av_packet_unref(ffmpeg.audio_packet);
     }
 
@@ -205,7 +237,12 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     let delta = position - audio.start_sample;
     if delta > 0 {
         let skip = delta as usize;
-        if skip <= audio.buffer[0].len() {
+        let min_len = audio.buffer[..num_channels]
+            .iter()
+            .map(|c| c.len())
+            .min()
+            .unwrap_or(0);
+        if skip <= min_len {
             for ch in 0..num_channels {
                 audio.buffer[ch].drain(0..skip);
             }
@@ -216,7 +253,13 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         }
     }
 
-    let copy_size = std::cmp::min(size as usize, audio.buffer[0].len());
+    // Shortest channel bounds the copy so divergent lengths cannot panic.
+    let min_len = audio.buffer[..num_channels]
+        .iter()
+        .map(|c| c.len())
+        .min()
+        .unwrap_or(0);
+    let copy_size = std::cmp::min(size as usize, min_len);
 
     for ch in 0..host_channels {
         let dest = *buffer.add(ch);
@@ -267,7 +310,12 @@ pub unsafe fn handle_get_peak_audio(file_ref: *mut c_void, param: *mut c_void) -
     let codec_channels = {
         let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         if !ffmpeg.audio_codec_ctx.is_null() {
-            crate::utils::importer::output_channels((*ffmpeg.audio_codec_ctx).ch_layout.nb_channels)
+            let raw = (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels;
+            if shared.prefs.audio_passthrough {
+                raw as usize
+            } else {
+                crate::utils::importer::output_channels(raw)
+            }
         } else {
             2
         }

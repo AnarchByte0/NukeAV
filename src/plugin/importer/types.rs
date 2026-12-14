@@ -328,22 +328,27 @@ impl Drop for ImporterShared {
     fn drop(&mut self) {
         // Stop background thread
         let _ = self.worker_tx.send(WorkerCommand::Terminate);
-        if let Some(handle) = self
+        // Extract the handle first so join() never runs while holding the
+        // worker_thread mutex.
+        let handle = self
             .worker_thread
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .take()
-        {
+            .take();
+        if let Some(handle) = handle {
             let _ = handle.join();
         }
 
         unsafe {
-            // Free the cache frames
-            let cache_guard = self.cache.0.lock().unwrap_or_else(|e| e.into_inner());
-            for f in &cache_guard.frame_cache {
-                let mut frame_ptr = f.frame;
-                if !frame_ptr.is_null() {
-                    av_frame_free(&mut frame_ptr);
+            // Free the cache frames (guard dropped at block end, before
+            // taking sws_cache/ffmpeg locks below).
+            {
+                let cache_guard = self.cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                for f in &cache_guard.frame_cache {
+                    let mut frame_ptr = f.frame;
+                    if !frame_ptr.is_null() {
+                        av_frame_free(&mut frame_ptr);
+                    }
                 }
             }
 

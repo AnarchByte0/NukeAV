@@ -56,8 +56,11 @@ fn checked_pixel_count(width: i32, height: i32) -> Option<usize> {
 }
 
 fn pts_to_frame(pts: i64, start_time: i64, time_base: AVRational, avg_frame_rate: AVRational) -> i32 {
+    if pts == AV_NOPTS_VALUE {
+        return 0;
+    }
     let pts_offset = if start_time != AV_NOPTS_VALUE {
-        pts - start_time
+        pts.checked_sub(start_time).unwrap_or(0)
     } else {
         pts
     };
@@ -124,11 +127,24 @@ pub fn worker_thread_loop(
                 }
                 // Check if already in cache
                 {
-                    let guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.frame_cache.iter().any(|f| f.frame_number == requested_frame) {
+                        guard.decoding_in_progress.remove(&requested_frame);
+                        drop(guard);
                         cache.1.notify_all();
+                        if terminate_after {
+                            break;
+                        }
                         continue;
                     }
+                }
+                if terminate_after {
+                    {
+                        let mut guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.decoding_in_progress.remove(&requested_frame);
+                    }
+                    cache.1.notify_all();
+                    break;
                 }
 
                 // Lock context to perform seek and decode
@@ -152,9 +168,13 @@ pub fn worker_thread_loop(
                         24.0
                     };
                     let time_sec = requested_frame as f64 / fps;
-                    let mut base_pts = (time_sec / (time_base.num as f64 / time_base.den as f64)) as i64;
+                    let mut base_pts = if time_base.num > 0 && time_base.den > 0 {
+                        (time_sec / (time_base.num as f64 / time_base.den as f64)) as i64
+                    } else {
+                        0
+                    };
                     if start_time != AV_NOPTS_VALUE {
-                        base_pts += start_time;
+                        base_pts = base_pts.checked_add(start_time).unwrap_or(i64::MAX);
                     }
                     let target_pts = base_pts;
 
@@ -192,6 +212,7 @@ pub fn worker_thread_loop(
                     let mut overshoot_seeks = 0;
                     let mut flushed = false;
                     let mut reached_eof = false;
+                    let mut pending_packet = false;
                     loop {
                         let receive_res = avcodec_receive_frame(ffmpeg.codec_ctx, ffmpeg.frame);
                         if receive_res == 0 {
@@ -211,6 +232,10 @@ pub fn worker_thread_loop(
                             let mut sw_frame: *mut AVFrame = ptr::null_mut();
                             let target_frame = if is_hw && decoded_frame >= requested_frame - PREROLL_CACHE_FRAMES {
                                 sw_frame = av_frame_alloc();
+                                if sw_frame.is_null() {
+                                    crate::log_debug!("worker: av_frame_alloc failed for HW transfer");
+                                    break;
+                                }
                                 if av_hwframe_transfer_data(sw_frame, ffmpeg.frame, 0) == 0 {
                                     // Preserve color tags (matrix/range) for YUV->RGB conversion
                                     av_frame_copy_props(sw_frame, ffmpeg.frame);
@@ -218,9 +243,11 @@ pub fn worker_thread_loop(
                                     (*sw_frame).best_effort_timestamp = (*ffmpeg.frame).best_effort_timestamp;
                                     sw_frame
                                 } else {
+                                    // Never cache/serve a GPU frame: it would
+                                    // be fed to sws_scale as CPU planes.
+                                    crate::log_debug!("worker: HW transfer failed for frame={}", decoded_frame);
                                     av_frame_free(&mut sw_frame);
-                                    sw_frame = ptr::null_mut();
-                                    ffmpeg.frame
+                                    break;
                                 }
                             } else {
                                 // Software frame, or HW frame far behind the
@@ -318,6 +345,7 @@ pub fn worker_thread_loop(
                                 }
                                 if vfr_gap_should_clamp(prev_frame_number, requested_frame, decoded_frame)
                                     && !prev_frame_clone.is_null()
+                                    && !is_hw_frame_format((*prev_frame_clone).format)
                                 {
                                     // VFR gap: the previous frame is still the
                                     // active frame at requested_frame. Serve a
@@ -357,11 +385,34 @@ pub fn worker_thread_loop(
                         // EAGAIN is platform-dependent (Linux/Windows 11, macOS 35):
                         // always derive it from libc instead of hardcoding a value.
                         } else if receive_res == -libc::EAGAIN {
+                            if pending_packet {
+                                let send_res = avcodec_send_packet(ffmpeg.codec_ctx, ffmpeg.packet);
+                                if send_res == 0 {
+                                    pending_packet = false;
+                                    av_packet_unref(ffmpeg.packet);
+                                    continue;
+                                } else if send_res == -libc::EAGAIN {
+                                    // Decoder full: drain one frame to make
+                                    // room, then retry the same packet.
+                                    if avcodec_receive_frame(ffmpeg.codec_ctx, ffmpeg.frame) == 0 {
+                                        continue;
+                                    }
+                                    break;
+                                } else {
+                                    pending_packet = false;
+                                    av_packet_unref(ffmpeg.packet);
+                                    break;
+                                }
+                            }
                             if av_read_frame(ffmpeg.format_ctx, ffmpeg.packet) >= 0 {
                                 if (*ffmpeg.packet).stream_index == video_stream_idx {
                                     let send_res = avcodec_send_packet(ffmpeg.codec_ctx, ffmpeg.packet);
-                                    av_packet_unref(ffmpeg.packet);
-                                    if send_res < 0 {
+                                    if send_res == 0 {
+                                        av_packet_unref(ffmpeg.packet);
+                                    } else if send_res == -libc::EAGAIN {
+                                        pending_packet = true;
+                                    } else {
+                                        av_packet_unref(ffmpeg.packet);
                                         break;
                                     }
                                 } else {
@@ -390,6 +441,10 @@ pub fn worker_thread_loop(
                         }
                     }
 
+                    if pending_packet {
+                        av_packet_unref(ffmpeg.packet);
+                    }
+
                     // At end of stream a request near the last frame is
                     // clamped to it instead of failing forever (durations
                     // often round past the real last frame). Keep a small
@@ -407,12 +462,16 @@ pub fn worker_thread_loop(
                                 clamp_sw
                             } else {
                                 av_frame_free(&mut clamp_sw);
-                                last_frame_clone
+                                ptr::null_mut()
                             }
                         } else {
                             last_frame_clone
                         };
-                        let clamped = av_frame_clone(clamp_src);
+                        let clamped = if clamp_src.is_null() {
+                            ptr::null_mut()
+                        } else {
+                            av_frame_clone(clamp_src)
+                        };
                         av_frame_free(&mut clamp_sw);
                         if !clamped.is_null() {
                             let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -498,20 +557,36 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
         if target_frame.is_null() {
             if !state.decoding_in_progress.contains(&requested_frame) {
                 state.decoding_in_progress.insert(requested_frame);
-                let _ = shared.worker_tx.send(WorkerCommand::DecodeVideoFrame(requested_frame));
+                if shared.worker_tx.send(WorkerCommand::DecodeVideoFrame(requested_frame)).is_err() {
+                    state.decoding_in_progress.remove(&requested_frame);
+                    return malUnknownError as prMALError;
+                }
             }
 
+            let mut timeouts = 0u32;
             while state.decoding_in_progress.contains(&requested_frame) && !state.frame_cache.iter().any(|f| f.frame_number == requested_frame) {
                 let (new_state, timeout_result) = cvar.wait_timeout(state, Duration::from_secs(CONDVAR_TIMEOUT_SECS)).unwrap_or_else(|e| e.into_inner());
+                state = new_state;
                 if timeout_result.timed_out() {
+                    timeouts += 1;
+                    let worker_dead = shared
+                        .worker_thread
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .as_ref()
+                        .map(|h| h.is_finished())
+                        .unwrap_or(true);
+                    // Slow decodes (long GOP / 8K) legitimately exceed one
+                    // timeout; only unwedge when the worker is gone or the
+                    // generous total deadline has passed.
+                    if !worker_dead && timeouts < 6 {
+                        continue;
+                    }
                     crate::log_debug!("handle_import_image: timeout waiting for frame={}", requested_frame);
-                    // Unwedge future requests for this frame.
-                    let mut timed_out_state = new_state;
-                    timed_out_state.decoding_in_progress.remove(&requested_frame);
+                    state.decoding_in_progress.remove(&requested_frame);
                     cvar.notify_all();
                     return malUnknownError as prMALError;
                 }
-                state = new_state;
             }
 
             for entry in &state.frame_cache {
@@ -598,7 +673,7 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             *sws_guard = Some(CachedSws { ctx, params });
         }
         let ctx = sws_guard.as_ref().unwrap().ctx;
-        sws_scale(
+        let scale_res = sws_scale(
             ctx,
             (*target_frame).data.as_ptr() as *const *const u8,
             (*target_frame).linesize.as_ptr(),
@@ -607,7 +682,7 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             dest_data.as_mut_ptr(),
             dest_linesize.as_mut_ptr(),
         );
-        true
+        scale_res >= 0
     };
 
     if target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f
@@ -644,7 +719,14 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
         // Keep the buffer locked during conversion: dropping the guard here
         // would let another aiGetFrame call resize and overwrite it.
         let rowbytes = import_image.rowbytes.max(0) as usize;
-        if sws_success && rowbytes > 0 {
+        let elem_size = if target_pix_fmt == PrPixelFormat_PrPixelFormat_BGRA_4444_32f {
+            std::mem::size_of::<f32>()
+        } else {
+            std::mem::size_of::<u16>()
+        };
+        let rowbytes_ok = rowbytes >= (width as usize) * 4 * elem_size
+            && rowbytes.is_multiple_of(elem_size);
+        if sws_success && rowbytes_ok {
             for row in 0..height as usize {
                 let src = &temp_buf[row * row_values..(row + 1) * row_values];
                 let dst_row = (import_image.pix as *mut u8).add(row * rowbytes);
@@ -660,6 +742,17 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             }
             return_error = malNoError as prMALError;
         }
+    } else if import_image.rowbytes < dst_w.saturating_mul(4) {
+        // Copy packed fields to locals first (no references into the
+        // packed struct).
+        let rowbytes_val = import_image.rowbytes;
+        crate::log_debug!(
+            "handle_import_image: rowbytes {} too small for width {}",
+            rowbytes_val,
+            dst_w
+        );
+        av_frame_free(&mut target_frame);
+        return malUnknownError as prMALError;
     } else {
         let dest_start = (import_image.pix as *mut u8).add(((import_image.dstHeight - 1) as usize).saturating_mul(import_image.rowbytes.max(0) as usize));
         let mut dest_data: [*mut u8; 4] = [dest_start, ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];

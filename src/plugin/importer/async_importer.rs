@@ -149,7 +149,9 @@ pub unsafe extern "C" fn async_importer_entry(selector: c_int, param: *mut c_voi
     match result {
         Ok(res) => res,
         Err(_) => {
-            crate::log_debug!("async_importer_entry PANICKED for selector = {}", selector);
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::log_debug!("async_importer_entry PANICKED for selector = {}", selector);
+            }));
             aiUnknownError as prMALError
         }
     }
@@ -493,29 +495,39 @@ unsafe fn handle_ai_get_frame(param: *mut c_void, async_data: &AsyncImporterData
         }
         let get_pixels = match (*ppix_funcs).ppixGetPixels {
             Some(f) => f,
-            None    => { release_suite(); return aiFrameNotFound as prMALError; }
+            None    => {
+                if let Some(dispose) = (*ppix_funcs).ppixDispose { dispose(ppix_hand); }
+                release_suite();
+                return aiFrameNotFound as prMALError;
+            }
         };
         let get_rb = match (*ppix_funcs).ppixGetRowbytes {
             Some(f) => f,
-            None    => { release_suite(); return aiFrameNotFound as prMALError; }
+            None    => {
+                if let Some(dispose) = (*ppix_funcs).ppixDispose { dispose(ppix_hand); }
+                release_suite();
+                return aiFrameNotFound as prMALError;
+            }
         };
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
 
         let result = do_decode(&async_data.shared, frame_number, width, height, rowbytes, chosen_fmt, dst);
-        release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
                 dispose(ppix_hand);
             }
+            release_suite();
             return aiFrameNotFound as prMALError;
         }
         if (*src_video).outFrame.is_null() {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
                 dispose(ppix_hand);
             }
+            release_suite();
             return aiUnknownError as prMALError;
         }
+        release_suite();
         *(*src_video).outFrame = ppix_hand;
         return aiNoError as prMALError;
     }
@@ -768,29 +780,39 @@ pub unsafe fn handle_get_source_video(std_parms: *mut crate::imStdParms, param1:
         }
         let get_pixels = match (*ppix_funcs).ppixGetPixels {
             Some(f) => f,
-            None    => { release_suite(); return malUnknownError as prMALError; }
+            None    => {
+                if let Some(dispose) = (*ppix_funcs).ppixDispose { dispose(ppix_hand); }
+                release_suite();
+                return malUnknownError as prMALError;
+            }
         };
         let get_rb = match (*ppix_funcs).ppixGetRowbytes {
             Some(f) => f,
-            None    => { release_suite(); return malUnknownError as prMALError; }
+            None    => {
+                if let Some(dispose) = (*ppix_funcs).ppixDispose { dispose(ppix_hand); }
+                release_suite();
+                return malUnknownError as prMALError;
+            }
         };
         let dst = get_pixels(ppix_hand);
         let rowbytes = get_rb(ppix_hand);
         
         let result = do_decode(&shared, frame_number, width, height, rowbytes, chosen_fmt, dst);
-        release_suite();
         if result != malNoError as prMALError {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
                 dispose(ppix_hand);
             }
+            release_suite();
             return malUnknownError as prMALError;
         }
         if (*src_video).outFrame.is_null() {
             if let Some(dispose) = (*ppix_funcs).ppixDispose {
                 dispose(ppix_hand);
             }
+            release_suite();
             return malUnknownError as prMALError;
         }
+        release_suite();
         *(*src_video).outFrame = ppix_hand;
         return malNoError as prMALError;
     }

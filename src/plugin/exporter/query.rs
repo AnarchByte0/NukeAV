@@ -279,6 +279,15 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
                 "mp4"
             }
         };
+        // GIF/WebP exporters always produce their own container regardless
+        // of the (video-codec oriented) container dropdown value.
+        let ext = if file_type == u32::from_be_bytes(*b"NukG") {
+            "gif"
+        } else if file_type == u32::from_be_bytes(*b"NukW") {
+            "webp"
+        } else {
+            ext
+        };
         
         crate::str_to_utf16(ext, core::ptr::addr_of_mut!(rec.outFileExtension) as *mut _, 256);
     }
@@ -369,7 +378,8 @@ pub(crate) fn validate_codec_container(
         if container != 0 && container != 7 {
             return Some(OutputSettingsError::IncompatibleVideoCodec);
         }
-        if colorspace == 3 {
+        // VP8 pipeline here has no alpha plane and no 10-bit formats.
+        if colorspace == 3 || colorspace == 1 || colorspace == 2 {
             return Some(OutputSettingsError::InvalidPixelFormat);
         }
     } else if file_type == nuk_9 {
@@ -381,6 +391,13 @@ pub(crate) fn validate_codec_container(
             return Some(OutputSettingsError::IncompatibleVideoCodec);
         }
         if colorspace == 3 && encoder_choice != 1 {
+            return Some(OutputSettingsError::InvalidPixelFormat);
+        }
+    } else if file_type == u32::from_be_bytes(*b"NukG")
+        || file_type == u32::from_be_bytes(*b"NukW")
+    {
+        // GIF/WebP are 8-bit BGRA pipelines; HDR colorspaces would clip.
+        if colorspace == 1 || colorspace == 2 {
             return Some(OutputSettingsError::InvalidPixelFormat);
         }
     } else if file_type == nuk_h || file_type == nuk_v {
@@ -519,5 +536,19 @@ mod tests {
         assert_eq!(validate_codec_container(ft(b"NukA"), 1, 3, 1), None);
         // VP9: libvpx supports yuva420p alpha.
         assert_eq!(validate_codec_container(ft(b"Nuk9"), 7, 3, 0), None);
+        // VP8 HDR (10-bit) unsupported in this pipeline.
+        assert_eq!(
+            validate_codec_container(ft(b"Nuk8"), 7, 1, 0),
+            Some(OutputSettingsError::InvalidPixelFormat)
+        );
+        // GIF/WebP HDR colorspaces clip through the 8-bit BGRA path.
+        assert_eq!(
+            validate_codec_container(ft(b"NukG"), 1, 2, 0),
+            Some(OutputSettingsError::InvalidPixelFormat)
+        );
+        assert_eq!(
+            validate_codec_container(ft(b"NukW"), 1, 1, 0),
+            Some(OutputSettingsError::InvalidPixelFormat)
+        );
     }
 }

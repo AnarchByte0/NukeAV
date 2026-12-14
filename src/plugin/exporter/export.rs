@@ -39,6 +39,11 @@ pub(crate) fn target_file_size_bitrate(size_mb: f64, duration_sec: f64, audio_bi
     (total_bps - audio_bitrate_bps.max(0.0)).max(MIN_VIDEO_BPS) as i64
 }
 
+/// Encoders that emit usable two-pass statistics (stats_out).
+fn encoder_supports_two_pass(name: &str) -> bool {
+    name.starts_with("libx26") || name.contains("libvpx") || name.contains("libaom")
+}
+
 fn audio_codec_name_for(choice: i32, container: i32) -> &'static str {
     if container == 7 {
         "opus"
@@ -216,9 +221,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut audio_bitrate_choice = 1; // default 128 kbps
                             let mut audio_codec_choice = 0; // AAC
                             let mut gop_size = 33;
-                            let mut profile = 0;
-                            let mut level = 0;
-                            let mut tier = 0;
+                            let mut profile = -1; // Auto (encoder derives)
+                            let mut level = -1;
+                            let mut tier = -1;
                             let mut colorspace = 0;
                             let mut include_alpha = false;
                             let mut gif_max_colors = 256;
@@ -329,13 +334,29 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
 
                             // Target File Size mode (4): derive the video
                             // bitrate from size/duration, then encode as CBR.
+                            // Effective audio bitrate: 0 when audio will not
+                            // be muxed (disabled/suppressed/GIF/WebP), real PCM
+                            // rate for PCM, estimated 2x dropdown for FLAC.
+                            let effective_audio_bps = if export_rec.exportAudio == 0
+                                || multiplexer_choice == 2
+                                || codec_choice == 5
+                                || codec_choice == 6
+                            {
+                                0.0
+                            } else {
+                                match audio_codec_choice {
+                                    2 => sample_rate * 16.0 * channels as f64,
+                                    3 => audio_bitrate as f64 * 2.0,
+                                    _ => audio_bitrate as f64,
+                                }
+                            };
                             let encoder_bitrate_mode = if bitrate_mode == 4 {
                                 let duration_sec = (export_rec.endTime - export_rec.startTime) as f64
                                     / 254_016_000_000.0;
                                 target_bitrate = target_file_size_bitrate(
                                     target_file_size_mb,
                                     duration_sec,
-                                    audio_bitrate as f64,
+                                    effective_audio_bps,
                                 ) as f64
                                     / 1_000_000.0;
                                 crate::log_debug!(
@@ -497,24 +518,27 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                         let mut total_passes = 1;
                                         let mut stats_in_buffer = Vec::<u8>::new();
                                         let mut pass_num = 1;
+                                        let mut force_single_pass = false;
 
                                         while pass_num <= total_passes && export_error.is_none() {
-                                            // Never start pass 2 with empty statistics:
-                                            // encoders reject PASS2 without stats_in.
+                                            // Pass 2 without statistics cannot run
+                                            // (encoders reject PASS2): fall back to a
+                                            // fresh single-pass encode instead.
                                             if pass_num == 2 && stats_in_buffer.is_empty() {
-                                                crate::log_debug!("Export error: second pass requested but first-pass encoder statistics are empty");
-                                                export_error = Some(PrExportReturnValue_exportReturn_ErrVideoEncoder as prMALError);
-                                                break;
+                                                crate::log_debug!("Export: pass 1 produced no encoder statistics; falling back to single-pass encode");
+                                                total_passes = 1;
+                                                pass_num = 1;
+                                                force_single_pass = true;
                                             }
                                             let current_stats_in = if pass_num == 2 { Some(stats_in_buffer.as_slice()) } else { None };
                                             let mut encoder_result: Result<crate::exporter::ffmpeg::FFmpegEncoder, String> = Err("No video encoder candidates".into());
 
                                             if pass_num == 1 && selected_vcodec.is_none() {
                                                 for &candidate in vcodec_candidates {
-                                                    let cand_is_hw = candidate.contains("nvenc") || candidate.contains("amf") || candidate.contains("qsv");
-                                                    let cand_passes = if multipass > 0 && !cand_is_hw { MULTIPASS_SOFTWARE_PASSES } else { MULTIPASS_HARDWARE_PASSES };
+                                                    let cand_is_hw = candidate.contains("nvenc") || candidate.contains("amf") || candidate.contains("qsv") || candidate.contains("videotoolbox");
+                                                    let cand_passes = if multipass > 0 && !cand_is_hw && encoder_supports_two_pass(candidate) { MULTIPASS_SOFTWARE_PASSES } else { MULTIPASS_HARDWARE_PASSES };
                                                     let encoder_pass = if cand_passes > 1 { pass_num } else { 0 };
-                                                    let enable_audio_this_pass = audio_render_initialized && multiplexer_choice != 2 && (pass_num == cand_passes);
+                                                    let enable_audio_this_pass = audio_render_initialized && multiplexer_choice != 2 && codec_choice != 5 && codec_choice != 6 && (pass_num == cand_passes);
                                                     log_debug(&format!("Trying video encoder: {}", candidate));
                                                     match crate::exporter::ffmpeg::FFmpegEncoder::new(
                                                         &output_path,
@@ -590,7 +614,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     par_den,
                                                     (target_bitrate * 1000000.0) as i64,
                                                     quality,
-                                                    audio_render_initialized && multiplexer_choice != 2 && pass_num == total_passes,
+                                                    audio_render_initialized && multiplexer_choice != 2 && codec_choice != 5 && codec_choice != 6 && pass_num == total_passes,
                                                     audio_codec,
                                                     sample_rate as i32,
                                                     channels,
@@ -612,7 +636,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     effective_container,
                                                     film_grain,
                                                     &custom_flags,
-                                                    pass_num,
+                                                    if force_single_pass { 0 } else { pass_num },
                                                     current_stats_in,
                                                     include_alpha,
                                                     gif_max_colors,
@@ -801,7 +825,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                     // Calculate times
                                                                     let elapsed_secs = start_instant.elapsed().as_secs_f64();
                                                                     let remaining_secs = if frame_index > 0 {
-                                                                        (elapsed_secs / frame_index as f64) * (total_frames - frame_index) as f64
+                                                                        (elapsed_secs / frame_index as f64) * total_frames.saturating_sub(frame_index) as f64
                                                                     } else {
                                                                         0.0
                                                                     };

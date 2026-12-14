@@ -9,12 +9,14 @@ use std::fs;
 /// built. Override with `VCPKG_COMMIT` to test another port version.
 const VCPKG_PINNED_COMMIT: &str = "2b79905aad2ce7189465c685f90636347f3ba767";
 
-/// Treat empty/0/false as "disabled" instead of "set".
+/// Boolean env flags use an explicit allowlist so typos like `off`/`no`
+/// cannot accidentally enable the flag (e.g. `SKIP_FFMPEG_BUILD=off`
+/// must not skip the FFmpeg build).
 fn env_flag(name: &str) -> bool {
     match env::var(name) {
         Ok(value) => {
             let value = value.trim();
-            !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
+            matches!(value, "1" | "true" | "TRUE" | "True" | "yes" | "YES" | "on" | "ON")
         }
         Err(_) => false,
     }
@@ -129,22 +131,37 @@ fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
     }
     lib_dirs.push(vcpkg_dir.join("installed").join(triplet).join("lib"));
 
+    // Only link a directory when it provides all five libraries
+    // (static or shared); a partial directory must fall through to the
+    // next candidate/stubs instead of leaving unresolved symbols.
     for dir in &lib_dirs {
-        let mut linked_any = false;
-        for name in ["avcodec", "avformat", "avutil", "swscale", "swresample"] {
-            if dir.join(format!("{name}.lib")).exists() || dir.join(format!("lib{name}.a")).exists() {
-                println!("cargo:rustc-link-search=native={}", dir.display());
+        let lib_present = |name: &str| {
+            dir.join(format!("{name}.lib")).exists()
+                || dir.join(format!("lib{name}.a")).exists()
+                || dir.join(format!("lib{name}.dylib")).exists()
+                || dir.join(format!("lib{name}.so")).exists()
+                || dir.join(format!("lib{name}.dll.a")).exists()
+        };
+        if ["avcodec", "avformat", "avutil", "swscale", "swresample"]
+            .iter()
+            .all(|name| lib_present(name))
+        {
+            println!("cargo:rustc-link-search=native={}", dir.display());
+            for name in ["avcodec", "avformat", "avutil", "swscale", "swresample"] {
                 println!("cargo:rustc-link-lib={name}");
-                linked_any = true;
             }
-        }
-        if linked_any {
             return;
         }
     }
 
     let bindings_path = out_dir.join("ffmpeg_bindings.rs");
-    let Ok(bindings) = fs::read_to_string(&bindings_path) else { return };
+    let Ok(bindings) = fs::read_to_string(&bindings_path) else {
+        panic!(
+            "SKIP_FFMPEG_BUILD is set but generated FFmpeg bindings not found at {}; \
+             cannot build test stubs",
+            bindings_path.display()
+        );
+    };
     let mut names: Vec<String> = Vec::new();
     let mut codec_ids: Vec<(i32, String)> = Vec::new();
     let mut in_extern = false;
@@ -161,7 +178,10 @@ fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
         if let Some(rest) = trimmed.strip_prefix("pub const AV_CODEC_ID_")
             && let Some(eq) = rest.find('=')
         {
-            let codec = rest[..eq].split(':').next().unwrap_or("").trim().to_ascii_lowercase();
+            let codec = rest[..eq].split(':').next().unwrap_or("").trim().to_ascii_lowercase()
+                .replace("libvpx_vp9", "libvpx-vp9")
+                .replace("libvpx_vp8", "libvpx-vp8")
+                .replace("libaom_av1", "libaom-av1");
             let value: i32 = rest[eq + 1..]
                 .trim()
                 .trim_end_matches(';')
@@ -190,7 +210,11 @@ fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
         }
     }
     if names.is_empty() {
-        return;
+        panic!(
+            "SKIP_FFMPEG_BUILD is set but no FFmpeg symbols were parsed from {}; \
+             the bindgen output format may have changed",
+            bindings_path.display()
+        );
     }
     let mut src = String::from("#include <stddef.h>\n");
     for (value, codec) in &codec_ids {
@@ -215,14 +239,23 @@ fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
 
 fn hack_portfile(vcpkg_dir: &Path, target_os: &str) {
     let portfile = vcpkg_dir.join("ports").join("ffmpeg").join("portfile.cmake");
-    
-    // Always start with a clean portfile from git
+
+    // Start from a clean portfile when this is a git checkout; on a
+    // cache-restored/non-git tree the checkout fails and we fall back to
+    // the on-disk content (already-patched trees are detected below).
     let _ = Command::new("git")
         .args(["checkout", "--", "ports/ffmpeg/portfile.cmake"])
         .current_dir(vcpkg_dir)
         .status();
 
-    let content = fs::read_to_string(&portfile).unwrap();
+    let content = fs::read_to_string(&portfile).unwrap_or_else(|e| {
+        panic!("Cannot read FFmpeg portfile at {}: {} (vcpkg tree incomplete?)", portfile.display(), e)
+    });
+
+    // Idempotent: a previously patched portfile needs no second patch.
+    if content.contains("--disable-everything --enable-decoder=vp8") {
+        return;
+    }
     
     let hwaccel_flags = if target_os == "windows" {
         " --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,vp9_d3d11va,vp9_d3d11va2"
@@ -255,7 +288,9 @@ fn hack_portfile(vcpkg_dir: &Path, target_os: &str) {
             portfile.display()
         );
     }
-    fs::write(&portfile, new_content).unwrap();
+    fs::write(&portfile, &new_content).unwrap_or_else(|e| {
+        panic!("Cannot write patched FFmpeg portfile at {}: {}", portfile.display(), e)
+    });
 }
 
 const FFMPEG_WRAPPER_HEADER: &str = r#"
@@ -263,11 +298,16 @@ const FFMPEG_WRAPPER_HEADER: &str = r#"
 #include <libavformat/avformat.h>
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/dict.h>
+#include <libavutil/error.h>
+#include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/imgutils.h>
+#include <libavutil/log.h>
 #include <libavutil/opt.h>
 #include <libavutil/pixdesc.h>
 #include <libavutil/samplefmt.h>
+#include <libavutil/version.h>
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 "#;
@@ -694,11 +734,18 @@ fn main() {
         .join(triplet)
         .join("include/libavcodec/avcodec.h")
         .exists();
-    let ffmpeg_lib_present = {
+    let ffmpeg_installed = ffmpeg_headers_present && {
         let lib_dir = vcpkg_dir.join("installed").join(triplet).join("lib");
-        lib_dir.join("avcodec.lib").exists() || lib_dir.join("libavcodec.a").exists()
+        ["avcodec", "avformat", "avutil", "swscale", "swresample"]
+            .iter()
+            .all(|name| {
+                lib_dir.join(format!("{name}.lib")).exists()
+                    || lib_dir.join(format!("lib{name}.a")).exists()
+                    || lib_dir.join(format!("lib{name}.dylib")).exists()
+                    || lib_dir.join(format!("lib{name}.so")).exists()
+                    || lib_dir.join(format!("lib{name}.dll.a")).exists()
+            })
     };
-    let ffmpeg_installed = ffmpeg_headers_present && ffmpeg_lib_present;
 
     // A partial cache restore may leave only a skeleton vcpkg directory
     // (no .git and/or no ports tree); drop it so the clone branch below
@@ -711,7 +758,25 @@ fn main() {
         && (!portfile_present
             || (!ffmpeg_headers_present && !vcpkg_dir.join(".git").exists()))
     {
-        let _ = fs::remove_dir_all(&vcpkg_dir);
+        // Never recursively delete a user-supplied VCPKG_ROOT tree: only
+        // build-owned trees (under OUT_DIR, our CI `.vcpkg` dir, or a tree
+        // we cloned and marked) may be auto-deleted for a clean re-clone.
+        let build_owned = vcpkg_dir.starts_with(&out_dir)
+            || vcpkg_dir
+                .file_name()
+                .map(|n| n == ".vcpkg")
+                .unwrap_or(false)
+            || vcpkg_dir.join(".nukeav-vcpkg-owned").exists();
+        if !build_owned {
+            panic!(
+                "Refusing to delete incomplete vcpkg tree at {} (VCPKG_ROOT is user-supplied). \
+                 Fix or remove that directory manually, or point VCPKG_ROOT at a dedicated build tree.",
+                vcpkg_dir.display()
+            );
+        }
+        if let Err(e) = fs::remove_dir_all(&vcpkg_dir) {
+            panic!("Failed to remove incomplete vcpkg tree at {}: {}", vcpkg_dir.display(), e);
+        }
     }
 
     if skip_ffmpeg_build {
@@ -723,6 +788,8 @@ fn main() {
             .args(["clone", "https://github.com/microsoft/vcpkg.git", vcpkg_dir.to_str().unwrap()])
             .status().unwrap();
         if !status.success() { panic!("Failed to clone vcpkg"); }
+        // Mark as build-owned so the skeleton-cleanup above may delete it.
+        let _ = fs::write(vcpkg_dir.join(".nukeav-vcpkg-owned"), "nukeav build-owned vcpkg tree\n");
 
         // vcpkg HEAD tracks a newer FFmpeg than our checked-in bindings
         // support, so build against a known-good commit.
@@ -778,7 +845,7 @@ fn main() {
             };
 
             if !vcpkg_binary.exists() && !bootstrap_vcpkg(&vcpkg_dir, &target_os) {
-                println!("cargo:warning=Could not bootstrap vcpkg; checking the existing installation.");
+                panic!("Could not bootstrap vcpkg at {} and no vcpkg binary exists; cannot install FFmpeg", vcpkg_dir.display());
             }
 
             let status = run_command_streaming(
@@ -791,7 +858,11 @@ fn main() {
                 &vcpkg_dir
             );
             if !status.success() {
-                println!("cargo:warning=Could not update FFmpeg; checking the existing installation.");
+                if ffmpeg_installed {
+                    println!("cargo:warning=Could not update FFmpeg; using the existing installation.");
+                } else {
+                    panic!("vcpkg install of FFmpeg failed and no usable existing installation is present");
+                }
             }
         } else {
             println!("cargo:warning=Could not check out the pinned vcpkg commit; using the existing FFmpeg installation.");

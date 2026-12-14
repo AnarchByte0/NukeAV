@@ -28,6 +28,19 @@ unsafe extern "C" fn ffmpeg_log_callback(
     fmt: *const c_char,
     vl: FfmpegVaList,
 ) {
+    // Invoked from arbitrary FFmpeg threads: never let a panic escape
+    // across the C boundary (would abort the host process).
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        ffmpeg_log_callback_inner(ptr, level, fmt, vl)
+    }));
+}
+
+unsafe fn ffmpeg_log_callback_inner(
+    ptr: *mut c_void,
+    level: c_int,
+    fmt: *const c_char,
+    vl: FfmpegVaList,
+) {
     if level > AV_LOG_WARNING as c_int {
         return;
     }
@@ -61,6 +74,31 @@ fn install_ffmpeg_log_callback() {
     FFMPEG_LOG_ONCE.call_once(|| unsafe {
         av_log_set_callback(Some(ffmpeg_log_callback));
     });
+}
+
+/// Free a user-allocated `stats_in` buffer (avcodec_free_context does not).
+/// Safe to call on any codec context (null-checks internally).
+unsafe fn free_codec_stats_in(ctx: *mut AVCodecContext) {
+    if !ctx.is_null() && !(*ctx).stats_in.is_null() {
+        av_free((*ctx).stats_in as *mut c_void);
+        (*ctx).stats_in = ptr::null_mut();
+    }
+}
+
+/// Saturating rc_buffer_size for large target bitrates.
+fn rc_buffer_i32(rate: i64) -> i32 {
+    i32::try_from(rate.saturating_mul(2)).unwrap_or(i32::MAX)
+}
+
+/// FFERRTAG('E','O','F',' ') — not exposed by bindgen.
+const AVERROR_EOF: i32 = -541_478_725;
+
+fn av_error_string(err: i32) -> String {
+    let mut buf = [0i8; 256];
+    unsafe {
+        av_strerror(err, buf.as_mut_ptr(), buf.len());
+        std::ffi::CStr::from_ptr(buf.as_ptr()).to_string_lossy().into_owned()
+    }
 }
 
 pub struct FFmpegEncoder {
@@ -222,6 +260,21 @@ impl FFmpegEncoder {
         if fps_num <= 0 || fps_den <= 0 {
             return Err(format!("Invalid frame rate {}/{}", fps_num, fps_den));
         }
+        if !(1..=16384).contains(&width) || !(1..=16384).contains(&height) {
+            return Err(format!("Invalid frame dimensions {}x{}", width, height));
+        }
+        // HDR temp-buffer element count, computed before any allocation so
+        // an oversize frame fails cleanly instead of mid-setup.
+        let hdr_elems: Option<usize> = if colorspace == 1 || colorspace == 2 {
+            Some(
+                (width as usize)
+                    .checked_mul(height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .ok_or_else(|| format!("Frame dimensions {}x{} too large for HDR buffer", width, height))?,
+            )
+        } else {
+            None
+        };
 
         install_ffmpeg_log_callback();
 
@@ -312,6 +365,8 @@ impl FFmpegEncoder {
         
         let is_gif = vcodec_name == "gif";
         let is_webp = vcodec_name.contains("webp");
+        // GIF/WebP muxers carry no audio stream in this pipeline.
+        let audio_enabled = audio_enabled && !is_gif && !is_webp;
 
         // Include-alpha is only wired for VP9/VP8 into WebM (Matroska
         // BlockAdditional alpha); other combinations stay opaque.
@@ -367,6 +422,17 @@ impl FFmpegEncoder {
                 }
             }
         }
+        // The GIF palette quantizer operates on packed BGRA rows; refuse
+        // any other negotiated format instead of corrupting planes.
+        if is_gif && dst_fmt != AV_PIX_FMT_BGRA {
+            free_codec_stats_in(codec_ctx);
+            avcodec_free_context(&mut codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err(format!(
+                "GIF encoder negotiated unsupported pixel format {} (need BGRA)",
+                dst_fmt
+            ));
+        }
         (*codec_ctx).pix_fmt = dst_fmt;
         (*codec_ctx).bit_rate = bitrate;
 
@@ -407,7 +473,9 @@ impl FFmpegEncoder {
         // Quality values come from the UI (Constant QP / Target Quality).
         // Clamp per family instead of hardcoding a value.
         let qp_str = format!("{}", quality.round().clamp(0.0, 51.0) as i32);
-        let crf_str = format!("{}", quality.round().clamp(0.0, 63.0) as i32);
+        // x264/x265 CRF range is 0..51; libvpx/libaom/SVT use 0..63.
+        let crf_max = if vcodec_name.contains("libx26") { 51.0 } else { 63.0 };
+        let crf_str = format!("{}", quality.round().clamp(0.0, crf_max) as i32);
         let gq_str = format!("{}", quality.round().clamp(1.0, 51.0) as i32);
 
         // Apply rate control to codec context
@@ -425,7 +493,7 @@ impl FFmpegEncoder {
             if bitrate_mode == 0 { // CBR
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = bitrate;
-                (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(bitrate);
             } else if bitrate_mode == 1 { // CQP: no target bitrate
                 (*codec_ctx).bit_rate = 0;
                 (*codec_ctx).rc_max_rate = 0;
@@ -434,8 +502,11 @@ impl FFmpegEncoder {
             } else if bitrate_mode == 2 { // VBR
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = max_bitrate;
-                (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
-            } else if bitrate_mode == 3 { // VBR with Target Quality
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(max_bitrate);
+            } else if bitrate_mode == 3 { // VBR with Target Quality (CQ ceiling)
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = max_bitrate;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(max_bitrate);
                 let cq_val = CString::new(qp_str.clone()).unwrap();
                 av_opt_set((*codec_ctx).priv_data, CString::new("cq").unwrap().as_ptr(), cq_val.as_ptr(), 0);
             }
@@ -507,7 +578,7 @@ impl FFmpegEncoder {
             if bitrate_mode == 0 {
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = bitrate;
-                (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(bitrate);
             } else if bitrate_mode == 1 || bitrate_mode == 3 {
                 // AMF CQP: no target bitrate (bit_rate was preset above).
                 (*codec_ctx).bit_rate = 0;
@@ -518,7 +589,7 @@ impl FFmpegEncoder {
             } else {
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = max_bitrate;
-                (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(max_bitrate);
             }
 
             let quality_str = match preset {
@@ -536,11 +607,11 @@ impl FFmpegEncoder {
             if bitrate_mode == 0 {
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = bitrate;
-                (*codec_ctx).rc_buffer_size = (bitrate * 2) as i32;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(bitrate);
             } else if bitrate_mode == 2 {
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = max_bitrate;
-                (*codec_ctx).rc_buffer_size = (max_bitrate * 2) as i32;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(max_bitrate);
             } else {
                 // ICQ/CQP: no target bitrate (bit_rate was preset above).
                 (*codec_ctx).bit_rate = 0;
@@ -565,8 +636,23 @@ impl FFmpegEncoder {
                 CString::new(preset_str).unwrap().as_ptr(),
                 0,
             );
+        } else if vcodec_name.contains("videotoolbox") {
+            // VideoToolbox: bitrate-driven modes only; quality modes clear
+            // the target bitrate (no CRF private option on this wrapper).
+            if bitrate_mode == 0 {
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = bitrate;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(bitrate);
+            } else if bitrate_mode == 2 || bitrate_mode == 3 {
+                (*codec_ctx).bit_rate = bitrate;
+                (*codec_ctx).rc_max_rate = max_bitrate;
+                (*codec_ctx).rc_buffer_size = rc_buffer_i32(max_bitrate);
+            } else {
+                (*codec_ctx).bit_rate = 0;
+                (*codec_ctx).rc_max_rate = 0;
+            }
         } else {
-            // Software (libaom-av1 / libvpx-vp9 / libvpx)
+            // Software (libaom-av1 / libvpx-vp9 / libvpx / libx264 / libx265 / libsvtav1 / gif / webp)
             // libvpx/libaom validate CRF against qmin/qmax, whose defaults are
             // 2/31 and reject the UI's 0..63 range.
             (*codec_ctx).qmin = 0;
@@ -609,6 +695,20 @@ impl FFmpegEncoder {
                 && (vcodec_name.contains("libaom") || vcodec_name.contains("libvpx")) {
                     av_opt_set((*codec_ctx).priv_data, CString::new("cpu-used").unwrap().as_ptr(), CString::new(cpu_val).unwrap().as_ptr(), 0);
                 }
+
+            // x264/x265 preset names (UI P1 fastest .. P7 slowest).
+            if vcodec_name.contains("libx264") || vcodec_name.contains("libx265") {
+                let x_preset = match preset {
+                    0 => "ultrafast",
+                    1 => "superfast",
+                    2 => "veryfast",
+                    3 => "faster",
+                    4 => "fast",
+                    5 => "medium",
+                    _ => "slow",
+                };
+                av_opt_set((*codec_ctx).priv_data, CString::new("preset").unwrap().as_ptr(), CString::new(x_preset).unwrap().as_ptr(), 0);
+            }
 
             // Row-based multithreading (and AV1 tiling at >=720p) so
             // multi-core CPUs actually encode at usable speeds.
@@ -682,7 +782,12 @@ impl FFmpegEncoder {
                 // a conflicting profile makes libvpx reject the encode, so
                 // leave it unknown and let the encoder derive it from pix_fmt.
                 let high_bitdepth_profile = profile >= 2;
-                if ten_bit == high_bitdepth_profile {
+                // Profiles 1/3 need 4:2:2/4:4:4 formats; this pipeline feeds
+                // 4:2:0, so forcing them would make libvpx reject the encode.
+                let desc = av_pix_fmt_desc_get(dst_fmt);
+                let subsampled_420 = desc.is_null() || (*desc).log2_chroma_w > 0;
+                let chroma_ok = !(matches!(profile, 1 | 3) && subsampled_420);
+                if ten_bit == high_bitdepth_profile && chroma_ok {
                     (*codec_ctx).profile = profile;
                 } else {
                     crate::log_debug!(
@@ -737,13 +842,13 @@ impl FFmpegEncoder {
             let mut errbuf = [0i8; 256];
             av_strerror(err, errbuf.as_mut_ptr(), errbuf.len());
             let err_str = unsafe { std::ffi::CStr::from_ptr(errbuf.as_ptr()) }.to_string_lossy().into_owned();
-            avcodec_free_context(&mut codec_ctx as *mut _);
+            { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
             avformat_free_context(fmt_ctx);
             return Err(format!("Failed to open video codec: {} ({})", err_str, err));
         }
 
         if avcodec_parameters_from_context((*stream).codecpar, codec_ctx) < 0 {
-            avcodec_free_context(&mut codec_ctx as *mut _);
+            { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
             avformat_free_context(fmt_ctx);
             return Err("Failed to copy video codec parameters".into());
         }
@@ -759,10 +864,17 @@ impl FFmpegEncoder {
         let mut audio_out_channels = channels;
 
         if audio_enabled {
-            let c_audio_codec_name = CString::new(audio_codec_name).map_err(|_| "Invalid audio codec name")?;
+            let c_audio_codec_name = match CString::new(audio_codec_name) {
+                Ok(c) => c,
+                Err(_) => {
+                    { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
+                    avformat_free_context(fmt_ctx);
+                    return Err("Invalid audio codec name".into());
+                }
+            };
             let audio_codec = avcodec_find_encoder_by_name(c_audio_codec_name.as_ptr());
             if audio_codec.is_null() {
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err(format!("Audio codec '{}' not found", audio_codec_name));
             }
@@ -771,14 +883,14 @@ impl FFmpegEncoder {
                 && let Err(e) =
                     check_codec_supported_in_output(fmt_ctx, audio_codec, audio_codec_name, true)
             {
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err(e);
             }
 
             audio_stream = avformat_new_stream(fmt_ctx, audio_codec);
             if audio_stream.is_null() {
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to create audio stream".into());
             }
@@ -786,7 +898,7 @@ impl FFmpegEncoder {
 
             audio_codec_ctx = avcodec_alloc_context3(audio_codec);
             if audio_codec_ctx.is_null() {
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to allocate audio codec context".into());
             }
@@ -916,7 +1028,7 @@ impl FFmpegEncoder {
                 || av_channel_layout_check(&(*audio_codec_ctx).ch_layout) == 0
             {
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err(format!(
                     "Failed to negotiate audio channel layout for codec '{}' ({} input channels)",
@@ -956,7 +1068,7 @@ impl FFmpegEncoder {
                 av_strerror(err, errbuf.as_mut_ptr(), errbuf.len());
                 let err_str = unsafe { std::ffi::CStr::from_ptr(errbuf.as_ptr()) }.to_string_lossy().into_owned();
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err(format!(
                     "Failed to open audio codec '{}': {} ({})",
@@ -966,7 +1078,7 @@ impl FFmpegEncoder {
 
             if avcodec_parameters_from_context((*audio_stream).codecpar, audio_codec_ctx) < 0 {
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to copy audio codec parameters".into());
             }
@@ -998,7 +1110,7 @@ impl FFmpegEncoder {
                     swr_free(&mut swr_ctx);
                 }
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to initialize audio resampler".into());
             }
@@ -1020,7 +1132,7 @@ impl FFmpegEncoder {
                 av_frame_free(&mut audio_frame as *mut _);
                 swr_free(&mut swr_ctx);
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to allocate audio frame buffer".into());
             }
@@ -1038,7 +1150,7 @@ impl FFmpegEncoder {
                     }
                     avcodec_free_context(&mut audio_codec_ctx as *mut _);
                 }
-                avcodec_free_context(&mut codec_ctx as *mut _);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
                 avformat_free_context(fmt_ctx);
                 return Err("Failed to open output file".into());
             }
@@ -1106,7 +1218,7 @@ impl FFmpegEncoder {
                 }
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
             }
-            avcodec_free_context(&mut codec_ctx as *mut _);
+            { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
             if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0 {
                 avio_closep(&mut (*fmt_ctx).pb);
             }
@@ -1142,7 +1254,7 @@ impl FFmpegEncoder {
         );
         if sws_ctx.is_null() {
             if !codec_ctx.is_null() {
-                avcodec_free_context(&mut codec_ctx);
+                { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx); }
             }
             if !audio_codec_ctx.is_null() {
                 avcodec_free_context(&mut audio_codec_ctx);
@@ -1174,20 +1286,71 @@ impl FFmpegEncoder {
             sws_setColorspaceDetails(sws_ctx, coeffs, 0, coeffs, 0, 0, 1 << 16, 1 << 16);
         }
 
-        let frame = av_frame_alloc();
+        // Declared before the macro: macro_rules hygiene resolves locals
+        // captured by the macro body at its definition site.
+        #[allow(unused_assignments)]
+        let mut frame: *mut AVFrame = ptr::null_mut();
+        #[allow(unused_assignments)]
+        let mut pkt: *mut AVPacket = ptr::null_mut();
+
+        // One cleanup path for every failure in this tail section.
+        macro_rules! bail_cleanup {
+            ($msg:expr) => {{
+                if !pkt.is_null() {
+                    av_packet_free(&mut pkt);
+                }
+                if !frame.is_null() {
+                    av_frame_free(&mut frame);
+                }
+                if !sws_ctx.is_null() {
+                    sws_freeContext(sws_ctx);
+                }
+                if !audio_frame.is_null() {
+                    av_frame_free(&mut audio_frame);
+                }
+                if !swr_ctx.is_null() {
+                    swr_free(&mut swr_ctx);
+                }
+                if !audio_codec_ctx.is_null() {
+                    avcodec_free_context(&mut audio_codec_ctx);
+                }
+                if !codec_ctx.is_null() {
+                    free_codec_stats_in(codec_ctx);
+                    avcodec_free_context(&mut codec_ctx);
+                }
+                if !fmt_ctx.is_null() {
+                    if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0 {
+                        avio_closep(&mut (*fmt_ctx).pb);
+                    }
+                    avformat_free_context(fmt_ctx);
+                }
+                return Err($msg);
+            }};
+        }
+
+        frame = av_frame_alloc();
+        if frame.is_null() {
+            bail_cleanup!("Failed to allocate video frame".to_string());
+        }
         (*frame).format = dst_fmt;
         (*frame).width = width;
         (*frame).height = height;
-        av_frame_get_buffer(frame, 32);
+        if av_frame_get_buffer(frame, 32) < 0 {
+            bail_cleanup!("Failed to allocate video frame buffer".to_string());
+        }
 
-        let pkt = av_packet_alloc();
+        pkt = av_packet_alloc();
+        if pkt.is_null() {
+            bail_cleanup!("Failed to allocate video packet".to_string());
+        }
 
-        let temp_bgra64 = if colorspace == 1 || colorspace == 2 {
-            let elems = (width as usize)
-                .checked_mul(height as usize)
-                .and_then(|px| px.checked_mul(4))
-                .ok_or_else(|| format!("Frame dimensions {}x{} too large for HDR buffer", width, height))?;
-            vec![0u16; elems]
+        let temp_bgra64 = if let Some(elems) = hdr_elems {
+            let mut v: Vec<u16> = Vec::new();
+            if v.try_reserve_exact(elems).is_err() {
+                bail_cleanup!(format!("Failed to allocate HDR temp buffer for {}x{}", width, height));
+            }
+            v.resize(elems, 0);
+            v
         } else {
             Vec::new()
         };
@@ -1219,6 +1382,71 @@ impl FFmpegEncoder {
             gif_max_colors: gif_max_colors.clamp(2, 256) as usize,
             gif_dither,
         })
+    }
+
+    /// Drain all currently available packets from `codec_ctx` to the muxer.
+    /// EAGAIN/EOF are success; any other receive error is reported.
+    unsafe fn drain_packets(
+        &mut self,
+        codec_ctx: *mut AVCodecContext,
+        stream: *mut AVStream,
+        is_audio: bool,
+    ) -> Result<(), String> {
+        loop {
+            let ret = avcodec_receive_packet(codec_ctx, self.pkt);
+            if ret == 0 {
+                if (*self.pkt).duration <= 0 {
+                    (*self.pkt).duration = if is_audio {
+                        self.audio_frame_size as i64
+                    } else {
+                        1
+                    };
+                }
+                av_packet_rescale_ts(self.pkt, (*codec_ctx).time_base, (*stream).time_base);
+                (*self.pkt).stream_index = (*stream).index;
+                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 {
+                    av_packet_unref(self.pkt);
+                    return Err("Failed to write packet".into());
+                }
+                av_packet_unref(self.pkt);
+                continue;
+            }
+            if ret == AVERROR_EOF || ret == -libc::EAGAIN {
+                return Ok(());
+            }
+            return Err(format!(
+                "avcodec_receive_packet failed: {} ({})",
+                av_error_string(ret),
+                ret
+            ));
+        }
+    }
+
+    /// Send a frame, draining packets and retrying on EAGAIN (encoders with
+    /// B-frames/lookahead have bounded internal queues).
+    unsafe fn send_and_drain(
+        &mut self,
+        codec_ctx: *mut AVCodecContext,
+        stream: *mut AVStream,
+        frame: *mut AVFrame,
+        is_audio: bool,
+    ) -> Result<(), String> {
+        loop {
+            let ret = avcodec_send_frame(codec_ctx, frame);
+            if ret == 0 {
+                break;
+            }
+            if ret == -libc::EAGAIN {
+                self.drain_packets(codec_ctx, stream, is_audio)?;
+                continue;
+            }
+            return Err(format!(
+                "avcodec_send_frame failed: {} ({})",
+                av_error_string(ret),
+                ret
+            ));
+        }
+        self.drain_packets(codec_ctx, stream, is_audio)
     }
 
     pub unsafe fn encode_frame(
@@ -1275,7 +1503,7 @@ impl FFmpegEncoder {
                 return Err("Failed to make video frame writable".into());
             }
 
-            sws_scale(
+            let scale_res = sws_scale(
                 self.sws_ctx,
                 src_data.as_ptr(),
                 src_linesize.as_ptr(),
@@ -1284,6 +1512,13 @@ impl FFmpegEncoder {
                 (*self.frame).data.as_mut_ptr(),
                 (*self.frame).linesize.as_mut_ptr(),
             );
+            if scale_res < 0 {
+                return Err(format!(
+                    "sws_scale failed: {} ({})",
+                    av_error_string(scale_res),
+                    scale_res
+                ));
+            }
 
             // GIF: quantize the BGRA frame onto a fixed palette built from
             // the first frame (median cut + configured dithering).
@@ -1292,7 +1527,15 @@ impl FFmpegEncoder {
                 let gh = (*self.frame).height as usize;
                 let stride = (*self.frame).linesize[0].unsigned_abs() as usize;
                 let data0 = (*self.frame).data[0];
-                if self.gif_quantizer.is_none() && !data0.is_null() {
+                if data0.is_null() || stride < gw.saturating_mul(4) {
+                    return Err(format!(
+                        "GIF frame data invalid (data null={}, stride={}, width={})",
+                        data0.is_null(),
+                        stride,
+                        gw
+                    ));
+                }
+                if self.gif_quantizer.is_none() {
                     let mut samples: Vec<[u8; 3]> = Vec::new();
                     for y in (0..gh).step_by(4) {
                         for x in (0..gw).step_by(16) {
@@ -1313,19 +1556,7 @@ impl FFmpegEncoder {
             (*self.frame).pts = self.video_pts;
             self.video_pts += 1;
 
-            if avcodec_send_frame(self.codec_ctx, self.frame) < 0 {
-                return Err("Error sending video frame to encoder".into());
-            }
-
-            while avcodec_receive_packet(self.codec_ctx, self.pkt) == 0 {
-                if (*self.pkt).duration <= 0 {
-                    (*self.pkt).duration = 1;
-                }
-                av_packet_rescale_ts(self.pkt, (*self.codec_ctx).time_base, (*self.stream).time_base);
-                (*self.pkt).stream_index = (*self.stream).index;
-                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
-                av_packet_unref(self.pkt);
-            }
+            self.send_and_drain(self.codec_ctx, self.stream, self.frame, false)?;
         }
 
         if let Some(audio_samples) = audio_data
@@ -1337,24 +1568,12 @@ impl FFmpegEncoder {
                     if av_frame_make_writable(self.audio_frame) < 0 {
                         return Err("Failed to make audio frame writable".into());
                     }
-                    self.fill_audio_frame(frame_size);
+                    self.fill_audio_frame(frame_size)?;
 
                     (*self.audio_frame).pts = self.audio_pts;
                     self.audio_pts += frame_size as i64;
 
-                    if avcodec_send_frame(self.audio_codec_ctx, self.audio_frame) < 0 {
-                        return Err("Error sending audio frame to encoder".into());
-                    }
-
-                    while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
-                        if (*self.pkt).duration <= 0 {
-                            (*self.pkt).duration = self.audio_frame_size as i64;
-                        }
-                        av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
-                        (*self.pkt).stream_index = (*self.audio_stream).index;
-                        if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
-                        av_packet_unref(self.pkt);
-                    }
+                    self.send_and_drain(self.audio_codec_ctx, self.audio_stream, self.audio_frame, true)?;
 
                     for ch in 0..self.audio_out_channels as usize {
                         self.audio_buffer[ch].drain(0..frame_size);
@@ -1381,8 +1600,13 @@ impl FFmpegEncoder {
         let planar = av_sample_fmt_is_planar(self.audio_sample_fmt) != 0;
 
         if planar {
-            let mut out_buffers: Vec<Vec<f32>> = vec![vec![0.0; max_out_samples as usize]; channels];
-            let mut out_ptrs: Vec<*mut u8> = out_buffers.iter_mut().map(|ch| ch.as_mut_ptr() as *mut u8).collect();
+            // swr writes raw samples in the encoder's planar format; decode
+            // per format instead of reinterpreting bytes as f32 (FLAC is
+            // S16P/S32P planar and would otherwise become garbage audio).
+            let bytes_per_sample = av_get_bytes_per_sample(self.audio_sample_fmt) as usize;
+            let mut out_buffers: Vec<Vec<u8>> =
+                vec![vec![0u8; max_out_samples as usize * bytes_per_sample]; channels];
+            let mut out_ptrs: Vec<*mut u8> = out_buffers.iter_mut().map(|ch| ch.as_mut_ptr()).collect();
 
             let converted = swr_convert(
                 self.swr_ctx,
@@ -1394,8 +1618,30 @@ impl FFmpegEncoder {
             if converted < 0 {
                 return Err(format!("Audio resampling failed: {}", converted));
             }
+            let n = converted as usize;
             for ch in 0..channels {
-                self.buffer_audio_samples(ch, &out_buffers[ch][..converted as usize]);
+                match self.audio_sample_fmt {
+                    AV_SAMPLE_FMT_FLTP => {
+                        let data = out_buffers[ch].as_ptr() as *const f32;
+                        let slice = core::slice::from_raw_parts(data, n);
+                        self.buffer_audio_samples(ch, slice);
+                    }
+                    AV_SAMPLE_FMT_S16P => {
+                        let data = out_buffers[ch].as_ptr() as *const i16;
+                        let floats: Vec<f32> =
+                            (0..n).map(|i| unsafe { *data.add(i) } as f32 / 32768.0).collect();
+                        self.buffer_audio_samples(ch, &floats);
+                    }
+                    AV_SAMPLE_FMT_S32P => {
+                        let data = out_buffers[ch].as_ptr() as *const i32;
+                        let floats: Vec<f32> =
+                            (0..n).map(|i| unsafe { *data.add(i) } as f32 / 2147483648.0).collect();
+                        self.buffer_audio_samples(ch, &floats);
+                    }
+                    fmt => {
+                        return Err(format!("Unsupported planar audio sample format: {}", fmt));
+                    }
+                }
             }
         } else {
             // Packed output: swr writes interleaved samples into out[0].
@@ -1434,6 +1680,14 @@ impl FFmpegEncoder {
                         }
                     }
                 }
+                AV_SAMPLE_FMT_S32 => {
+                    let data = interleaved.as_ptr() as *const i32;
+                    for i in 0..n {
+                        for ch in 0..channels {
+                            converted_channels[ch].push(*data.add(i * channels + ch) as f32 / 2147483648.0);
+                        }
+                    }
+                }
                 fmt => return Err(format!("Unsupported packed audio sample format: {}", fmt)),
             }
             for ch in 0..channels {
@@ -1453,11 +1707,18 @@ impl FFmpegEncoder {
             // chunk is larger than the cap.
             let drop_count = (new_len - MAX_BUFFER_SAMPLES).min(self.audio_buffer[channel].len());
             self.audio_buffer[channel].drain(0..drop_count);
+            // Dropped samples shift the timeline: advance PTS to stay in sync.
+            self.audio_pts += drop_count as i64;
+            crate::log_debug!(
+                "audio buffer cap: dropped {} samples on channel {} (PTS realigned)",
+                drop_count,
+                channel
+            );
         }
         self.audio_buffer[channel].extend_from_slice(samples);
     }
 
-    unsafe fn fill_audio_frame(&mut self, samples: usize) {
+    unsafe fn fill_audio_frame(&mut self, samples: usize) -> Result<(), String> {
         let channels = self.audio_out_channels as usize;
         // Planar planes live in extended_data for >8 channels; data[] only
         // holds the first 8 pointers. Fall back to data[ch] when extended_data
@@ -1476,9 +1737,10 @@ impl FFmpegEncoder {
             AV_SAMPLE_FMT_FLTP => {
                 for ch in 0..channels {
                     let dest = plane_ptr(ch) as *mut f32;
-                    if !dest.is_null() {
-                        ptr::copy_nonoverlapping(self.audio_buffer[ch].as_ptr(), dest, samples);
+                    if dest.is_null() {
+                        return Err(format!("Audio frame plane {} is null (FLTP)", ch));
                     }
+                    ptr::copy_nonoverlapping(self.audio_buffer[ch].as_ptr(), dest, samples);
                 }
             }
             AV_SAMPLE_FMT_FLT => {
@@ -1502,7 +1764,7 @@ impl FFmpegEncoder {
                 for ch in 0..channels {
                     let dest = plane_ptr(ch) as *mut i16;
                     if dest.is_null() {
-                        continue;
+                        return Err(format!("Audio frame plane {} is null (S16P)", ch));
                     }
                     for i in 0..samples {
                         *dest.add(i) =
@@ -1510,24 +1772,43 @@ impl FFmpegEncoder {
                     }
                 }
             }
+            AV_SAMPLE_FMT_S32P => {
+                for ch in 0..channels {
+                    let dest = plane_ptr(ch) as *mut i32;
+                    if dest.is_null() {
+                        return Err(format!("Audio frame plane {} is null (S32P)", ch));
+                    }
+                    for i in 0..samples {
+                        *dest.add(i) =
+                            (self.audio_buffer[ch][i].clamp(-1.0, 1.0) * 2147483647.0) as i32;
+                    }
+                }
+            }
+            AV_SAMPLE_FMT_S32 => {
+                let dest = (*self.audio_frame).data[0] as *mut i32;
+                if dest.is_null() {
+                    return Err("Audio frame packed plane is null (S32)".into());
+                }
+                for i in 0..samples {
+                    for ch in 0..channels {
+                        *dest.add(i * channels + ch) =
+                            (self.audio_buffer[ch][i].clamp(-1.0, 1.0) * 2147483647.0) as i32;
+                    }
+                }
+            }
             fmt => {
-                crate::log_debug!("Unsupported audio sample format for frame fill: {}", fmt);
+                return Err(format!(
+                    "Unsupported audio sample format for frame fill: {}",
+                    fmt
+                ));
             }
         }
+        Ok(())
     }
 
     pub unsafe fn finish(&mut self) -> Result<(), String> {
         if !self.codec_ctx.is_null() {
-            avcodec_send_frame(self.codec_ctx, ptr::null());
-            while avcodec_receive_packet(self.codec_ctx, self.pkt) == 0 {
-                if (*self.pkt).duration <= 0 {
-                    (*self.pkt).duration = 1;
-                }
-                av_packet_rescale_ts(self.pkt, (*self.codec_ctx).time_base, (*self.stream).time_base);
-                (*self.pkt).stream_index = (*self.stream).index;
-                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
-                av_packet_unref(self.pkt);
-            }
+            self.send_and_drain(self.codec_ctx, self.stream, ptr::null_mut(), false)?;
         }
 
         if self.has_audio && !self.audio_codec_ctx.is_null() {
@@ -1541,8 +1822,12 @@ impl FFmpegEncoder {
                 }
                 let fixed_frame_size = (*self.audio_codec_ctx).frame_size > 0;
                 let samples = if fixed_frame_size {
+                    // Pad only when short; resize() would truncate a longer
+                    // remainder and silently discard samples.
                     for ch in 0..self.audio_out_channels as usize {
-                        self.audio_buffer[ch].resize(self.audio_frame_size, 0.0);
+                        if self.audio_buffer[ch].len() < self.audio_frame_size {
+                            self.audio_buffer[ch].resize(self.audio_frame_size, 0.0);
+                        }
                     }
                     self.audio_frame_size
                 } else {
@@ -1553,37 +1838,18 @@ impl FFmpegEncoder {
                     return Err("Failed to make audio frame writable".into());
                 }
                 (*self.audio_frame).nb_samples = samples as i32;
-                self.fill_audio_frame(samples);
+                self.fill_audio_frame(samples)?;
                 (*self.audio_frame).pts = self.audio_pts;
                 self.audio_pts += samples as i64;
 
-                if avcodec_send_frame(self.audio_codec_ctx, self.audio_frame) == 0 {
-                    while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
-                        if (*self.pkt).duration <= 0 {
-                            (*self.pkt).duration = self.audio_frame_size as i64;
-                        }
-                        av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
-                        (*self.pkt).stream_index = (*self.audio_stream).index;
-                        if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
-                        av_packet_unref(self.pkt);
-                    }
-                }
+                self.send_and_drain(self.audio_codec_ctx, self.audio_stream, self.audio_frame, true)?;
 
                 for ch in 0..self.audio_out_channels as usize {
                     self.audio_buffer[ch].drain(0..samples);
                 }
             }
 
-            avcodec_send_frame(self.audio_codec_ctx, ptr::null());
-            while avcodec_receive_packet(self.audio_codec_ctx, self.pkt) == 0 {
-                if (*self.pkt).duration <= 0 {
-                    (*self.pkt).duration = self.audio_frame_size as i64;
-                }
-                av_packet_rescale_ts(self.pkt, (*self.audio_codec_ctx).time_base, (*self.audio_stream).time_base);
-                (*self.pkt).stream_index = (*self.audio_stream).index;
-                if av_interleaved_write_frame(self.fmt_ctx, self.pkt) < 0 { return Err("Failed to write packet".into()); }
-                av_packet_unref(self.pkt);
-            }
+            self.send_and_drain(self.audio_codec_ctx, self.audio_stream, ptr::null_mut(), true)?;
         }
 
         if av_write_trailer(self.fmt_ctx) < 0 {

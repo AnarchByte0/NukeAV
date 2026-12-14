@@ -27,7 +27,7 @@ pub struct CachedMetadata {
 }
 
 /// (path, mtime_ms, file size, stream index)
-type MetadataKey = (String, u64, u64, i32);
+type MetadataKey = (String, u64, u64, i32, bool);
 static METADATA_CACHE: OnceLock<Mutex<HashMap<MetadataKey, CachedMetadata>>> = OnceLock::new();
 
 /// Pixel formats carrying a real alpha plane.
@@ -126,7 +126,12 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     if crate::importer::types::get_instance(file_ref).is_some() {
         file_info.privatedata = file_ref;
     }
-    let cache_key: MetadataKey = (path_str.clone(), mtime_ms, file_size, stream_idx);
+    // Channel reporting depends on the passthrough pref, so it must be
+    // part of the cache key; using the config-backed default (the same
+    // source the open path uses) also avoids reading an unverified-length
+    // host prefs pointer.
+    let audio_passthrough = crate::utils::importer::default_importer_prefs().audio_passthrough;
+    let cache_key: MetadataKey = (path_str.clone(), mtime_ms, file_size, stream_idx, audio_passthrough);
 
     let cache = METADATA_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -304,10 +309,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         
         file_info.hasAudio = 1;
         let raw_channels = (*audio_codec_par).ch_layout.nb_channels;
-        let host_passthrough = crate::importer::types::parse_importer_prefs_ptr(file_info.prefs)
-            .map(|p| p.audio_passthrough)
-            .unwrap_or(false);
-        file_info.audInfo.numChannels = if host_passthrough {
+        file_info.audInfo.numChannels = if audio_passthrough {
             raw_channels
         } else {
             crate::utils::importer::output_channels(raw_channels) as i32

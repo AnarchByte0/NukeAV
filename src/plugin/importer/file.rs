@@ -11,27 +11,63 @@ pub unsafe extern "C" fn get_format(
     ctx: *mut AVCodecContext,
     pix_fmts: *const AVPixelFormat,
 ) -> AVPixelFormat {
-    let mut offered = Vec::new();
-    let mut i = 0;
-    while *pix_fmts.add(i) != AV_PIX_FMT_NONE {
-        let fmt = *pix_fmts.add(i);
-        offered.push(fmt);
-        i += 1;
+    // Invoked from inside FFmpeg's decoder: a panic here would escape
+    // across the C boundary and abort the host. Fall back to the first
+    // offered format (usually a software format) on any failure.
+    let fallback = if pix_fmts.is_null() {
+        AV_PIX_FMT_NONE
+    } else {
+        *pix_fmts
+    };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+        get_format_inner(ctx, pix_fmts)
+    })) {
+        Ok(fmt) => fmt,
+        Err(_) => fallback,
     }
-    crate::log_debug!("get_format: offered formats = {:?}", offered);
-    
-    let mut i = 0;
-    while *pix_fmts.add(i) != AV_PIX_FMT_NONE {
+}
+
+unsafe fn get_format_inner(
+    ctx: *mut AVCodecContext,
+    pix_fmts: *const AVPixelFormat,
+) -> AVPixelFormat {
+    if pix_fmts.is_null() {
+        return AV_PIX_FMT_NONE;
+    }
+    // Only accept a HW format matching the device actually created
+    // (D3D11VA vs CUDA vs VideoToolbox); otherwise keep scanning so a
+    // software format further down the list is selected.
+    let hw_type = if ctx.is_null() || (*ctx).hw_device_ctx.is_null() {
+        AV_HWDEVICE_TYPE_NONE
+    } else {
+        let device = (*(*ctx).hw_device_ctx).data as *mut AVHWDeviceContext;
+        if device.is_null() {
+            AV_HWDEVICE_TYPE_NONE
+        } else {
+            (*device).type_
+        }
+    };
+    let mut i = 0usize;
+    while i < 64 {
         let fmt = *pix_fmts.add(i);
-        if (fmt == AV_PIX_FMT_D3D11
-            || fmt == AV_PIX_FMT_D3D11VA_VLD
-            || fmt == AV_PIX_FMT_DXVA2_VLD
-            || fmt == AV_PIX_FMT_CUDA
-            || fmt == AV_PIX_FMT_VIDEOTOOLBOX)
-            && !(*ctx).hw_device_ctx.is_null() {
-                crate::log_debug!("get_format: SELECTED HW FORMAT = {}", fmt);
-                return fmt;
-            }
+        if fmt == AV_PIX_FMT_NONE {
+            break;
+        }
+        let want = if fmt == AV_PIX_FMT_D3D11 || fmt == AV_PIX_FMT_D3D11VA_VLD {
+            AV_HWDEVICE_TYPE_D3D11VA
+        } else if fmt == AV_PIX_FMT_CUDA {
+            AV_HWDEVICE_TYPE_CUDA
+        } else if fmt == AV_PIX_FMT_VIDEOTOOLBOX {
+            AV_HWDEVICE_TYPE_VIDEOTOOLBOX
+        } else if fmt == AV_PIX_FMT_DXVA2_VLD {
+            AV_HWDEVICE_TYPE_DXVA2
+        } else {
+            AV_HWDEVICE_TYPE_NONE
+        };
+        if want != AV_HWDEVICE_TYPE_NONE && want == hw_type {
+            crate::log_verbose!("get_format: SELECTED HW FORMAT = {}", fmt);
+            return fmt;
+        }
         i += 1;
     }
     *pix_fmts
@@ -294,7 +330,11 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
                         let channels = (*audio_codec_ctx).ch_layout.nb_channels;
                         
                         let in_ch_layout = (*audio_codec_ctx).ch_layout;
-                        let out_channels = crate::utils::importer::output_channels(channels) as i32;
+                        let out_channels = if prefs.audio_passthrough {
+                            channels
+                        } else {
+                            crate::utils::importer::output_channels(channels) as i32
+                        };
                         let mut out_ch_layout = (*audio_codec_ctx).ch_layout;
                         if out_channels != channels {
                             // 5.1/7.1 -> stereo (swresample applies the standard downmix matrix)
@@ -330,8 +370,45 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         }
     }
 
-    let frame = av_frame_alloc();
-    let packet = av_packet_alloc();
+    // A null audio frame would crash the first receive; disable audio
+    // cleanly instead of storing it in the shared context.
+    if audio_frame.is_null() {
+        if !swr_ctx.is_null() {
+            swr_free(&mut swr_ctx);
+        }
+        if !audio_codec_ctx.is_null() {
+            avcodec_free_context(&mut audio_codec_ctx);
+        }
+        audio_buffer.clear();
+    }
+
+    let mut frame = av_frame_alloc();
+    let mut packet = av_packet_alloc();
+    if frame.is_null() || packet.is_null() {
+        if !packet.is_null() {
+            av_packet_free(&mut packet);
+        }
+        if !frame.is_null() {
+            av_frame_free(&mut frame);
+        }
+        if !audio_frame.is_null() {
+            av_frame_free(&mut audio_frame);
+        }
+        if !audio_codec_ctx.is_null() {
+            avcodec_free_context(&mut audio_codec_ctx);
+        }
+        if !swr_ctx.is_null() {
+            swr_free(&mut swr_ctx);
+        }
+        if !codec_ctx.is_null() {
+            avcodec_free_context(&mut codec_ctx);
+        }
+        if !hw_device_ctx.is_null() {
+            av_buffer_unref(&mut hw_device_ctx);
+        }
+        avformat_close_input(&mut fmt_ctx);
+        return malUnknownError as prMALError;
+    }
 
     // Open a second demuxer context for the audio path so the video worker and
     // audio decoding never interleave av_read_frame calls on one AVFormatContext
@@ -339,7 +416,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     // demuxer away mid-decode, producing missing frames).
     let mut audio_format_ctx: *mut AVFormatContext = ptr::null_mut();
     let mut audio_packet = av_packet_alloc();
-    if audio_stream_idx != -1 && !audio_codec_ctx.is_null() {
+    if audio_stream_idx != -1 && !audio_codec_ctx.is_null() && !audio_packet.is_null() {
         if avformat_open_input(&mut audio_format_ctx, path_c.as_ptr(), ptr::null_mut(), ptr::null_mut()) != 0 {
             audio_format_ctx = ptr::null_mut();
         } else if avformat_find_stream_info(audio_format_ctx, ptr::null_mut()) < 0
@@ -396,7 +473,15 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         let cache_clone = Arc::clone(&cache);
         let video_stream_idx_val = video_stream_idx;
         Some(std::thread::spawn(move || {
-            crate::importer::image::worker_thread_loop(ffmpeg_clone, video_stream_idx_val, cache_clone, rx);
+            // Contain worker panics: without this a panic in the decode
+            // loop kills the only decode thread (and, pre-1.81 semantics,
+            // could abort the host). On panic the receiver drops, so
+            // senders fail fast instead of waiting out the condvar timeout
+            // for every subsequent frame.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                crate::importer::image::worker_thread_loop(ffmpeg_clone, video_stream_idx_val, cache_clone, rx);
+            }));
+            crate::log_debug!("importer worker thread exited (panic contained)");
         }))
     } else {
         drop(rx);
@@ -405,7 +490,12 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
 
     let audio_channels = if audio_stream_idx != -1 {
         let stream = *(*fmt_ctx).streams.add(audio_stream_idx as usize);
-        crate::utils::importer::output_channels((*(*stream).codecpar).ch_layout.nb_channels) as i32
+        let raw = (*(*stream).codecpar).ch_layout.nb_channels;
+        if prefs.audio_passthrough {
+            raw
+        } else {
+            crate::utils::importer::output_channels(raw) as i32
+        }
     } else {
         0
     };

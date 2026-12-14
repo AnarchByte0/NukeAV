@@ -310,18 +310,21 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                                 builder.add_dropdown_item(b"NukeAV1Encoder\0", 3, "Hardware Encoding (AMF)");
                                 builder.add_dropdown_item(b"NukeAV1Encoder\0", 4, "Hardware Encoding (QSV)");
 
-                                builder.add_dropdown(codec_group, b"NukeAV1Profile\0", "Profile", 0);
+                                builder.add_dropdown(codec_group, b"NukeAV1Profile\0", "Profile", -1);
+                                builder.add_dropdown_item(b"NukeAV1Profile\0", -1, "Auto");
                                 builder.add_dropdown_item(b"NukeAV1Profile\0", 0, "Main");
                                 builder.add_dropdown_item(b"NukeAV1Profile\0", 1, "High");
                                 builder.add_dropdown_item(b"NukeAV1Profile\0", 2, "Professional");
 
-                                builder.add_dropdown(codec_group, b"NukeAV1Level\0", "Level", 0);
+                                builder.add_dropdown(codec_group, b"NukeAV1Level\0", "Level", -1);
+                                builder.add_dropdown_item(b"NukeAV1Level\0", -1, "Auto");
                                 builder.add_dropdown_item(b"NukeAV1Level\0", 0, "5.0");
                                 builder.add_dropdown_item(b"NukeAV1Level\0", 1, "5.1");
                                 builder.add_dropdown_item(b"NukeAV1Level\0", 2, "5.2");
                                 builder.add_dropdown_item(b"NukeAV1Level\0", 3, "6.0");
 
-                                builder.add_dropdown(codec_group, b"NukeAV1Tier\0", "Tier", 0);
+                                builder.add_dropdown(codec_group, b"NukeAV1Tier\0", "Tier", -1);
+                                builder.add_dropdown_item(b"NukeAV1Tier\0", -1, "Auto");
                                 builder.add_dropdown_item(b"NukeAV1Tier\0", 0, "Main");
                                 builder.add_dropdown_item(b"NukeAV1Tier\0", 1, "High");
 
@@ -345,7 +348,8 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                                 let codec_group = b"NukeVP9EncodingGroup\0";
                                 builder.add_group(ADBEVideoTabGroup, codec_group, "Encoding Settings");
 
-                                builder.add_dropdown(codec_group, b"NukeVP9Profile\0", "Profile", 0);
+                                builder.add_dropdown(codec_group, b"NukeVP9Profile\0", "Profile", -1);
+                                builder.add_dropdown_item(b"NukeVP9Profile\0", -1, "Auto");
                                 builder.add_dropdown_item(b"NukeVP9Profile\0", 0, "Profile 0 (8-bit 4:2:0)");
                                 builder.add_dropdown_item(b"NukeVP9Profile\0", 1, "Profile 1 (8-bit 4:2:2/4:4:4)");
                                 builder.add_dropdown_item(b"NukeVP9Profile\0", 2, "Profile 2 (10/12-bit 4:2:0)");
@@ -889,6 +893,7 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
 
         let profile_id = b"NukeAV1Profile\0";
         rebuild_int_dropdown(profile_id, &[
+            (-1, "Auto"),
             (0, "Main"),
             (1, "High"),
             (2, "Professional"),
@@ -896,6 +901,7 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
 
         let level_id = b"NukeAV1Level\0";
         rebuild_int_dropdown(level_id, &[
+            (-1, "Auto"),
             (0, "5.0"),
             (1, "5.1"),
             (2, "5.2"),
@@ -904,12 +910,14 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
 
         let tier_id = b"NukeAV1Tier\0";
         rebuild_int_dropdown(tier_id, &[
+            (-1, "Auto"),
             (0, "Main"),
             (1, "High"),
         ]);
     } else if file_type == nuk9 {
         let profile_id = b"NukeVP9Profile\0";
         rebuild_int_dropdown(profile_id, &[
+            (-1, "Auto"),
             (0, "Profile 0 (8-bit 4:2:0)"),
             (1, "Profile 1 (8-bit 4:2:2/4:4:4)"),
             (2, "Profile 2 (10/12-bit 4:2:0)"),
