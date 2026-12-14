@@ -197,6 +197,71 @@ pub struct CachedSws {
 unsafe impl Send for CachedSws {}
 unsafe impl Sync for CachedSws {}
 
+/// Per-clip importer prefs (serialized into the host's opaque prefs buffer
+/// via imGetPrefs8/imGetInstancePrefs, parsed back on later calls).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ImporterPrefs {
+    pub force_software: bool,
+    /// 0 = limited (MPEG), 1 = full (JPEG), 2 = auto (from stream tags).
+    pub color_range_override: i32,
+    pub audio_passthrough: bool,
+}
+
+impl Default for ImporterPrefs {
+    fn default() -> Self {
+        Self {
+            force_software: false,
+            color_range_override: 2,
+            audio_passthrough: false,
+        }
+    }
+}
+
+const IMPORTER_PREFS_MAGIC: u32 = 0x4E4B_5031; // "NKP1"
+pub const IMPORTER_PREFS_LEN: usize = 20;
+
+/// Serialize prefs to the opaque host buffer format (little-endian u32s:
+/// magic, then force_software, color_range_override, audio_passthrough as 0/1).
+pub fn serialize_importer_prefs(prefs: &ImporterPrefs) -> [u8; IMPORTER_PREFS_LEN] {
+    let mut buf = [0u8; IMPORTER_PREFS_LEN];
+    let write_u32 = |buf: &mut [u8], off: usize, v: u32| {
+        buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+    };
+    write_u32(&mut buf, 0, IMPORTER_PREFS_MAGIC);
+    write_u32(&mut buf, 4, prefs.force_software as u32);
+    write_u32(&mut buf, 8, prefs.color_range_override as u32);
+    write_u32(&mut buf, 12, prefs.audio_passthrough as u32);
+    buf
+}
+
+/// Parse a prefs buffer previously produced by `serialize_importer_prefs`.
+/// Returns None for foreign/short buffers.
+pub fn parse_importer_prefs(bytes: &[u8]) -> Option<ImporterPrefs> {
+    if bytes.len() < IMPORTER_PREFS_LEN {
+        return None;
+    }
+    let read_u32 = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(bytes[off..off + 4].try_into().ok()?))
+    };
+    if read_u32(0)? != IMPORTER_PREFS_MAGIC {
+        return None;
+    }
+    Some(ImporterPrefs {
+        force_software: read_u32(4)? != 0,
+        color_range_override: read_u32(8)? as i32,
+        audio_passthrough: read_u32(12)? != 0,
+    })
+}
+
+/// Parse prefs from a host-provided opaque pointer (may be null or foreign).
+pub unsafe fn parse_importer_prefs_ptr(ptr: *mut c_void) -> Option<ImporterPrefs> {
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = std::slice::from_raw_parts(ptr as *const u8, IMPORTER_PREFS_LEN);
+    parse_importer_prefs(bytes)
+}
+
 /// Mutable audio decode state, owned behind a Mutex so importer callbacks
 /// only ever hold a shared reference to ImporterShared.
 pub struct AudioBufferState {
@@ -226,6 +291,8 @@ pub struct ImporterShared {
     /// Source video bit depth (8 for SDR). Gates 32f/16u pixel-format
     /// preference in the async importer (SDR stays on the 8u fast path).
     pub bit_depth: u8,
+    /// Per-clip prefs from imGetPrefs8/config (applied at open time).
+    pub prefs: ImporterPrefs,
     pub hw_device_ctx: *mut AVBufferRef,
     pub last_decoded_frame: Mutex<i32>,
     pub temp_bgra64_buffer: Mutex<Vec<u16>>,
@@ -468,6 +535,24 @@ mod tests {
             assert_eq!(select_streams(&mut input, 0), (-1, 0));
             assert_eq!(select_streams(&mut input, 1), (-1, -1));
         }
+    }
+
+    #[test]
+    fn importer_prefs_serialize_roundtrip() {
+        let prefs = ImporterPrefs {
+            force_software: true,
+            color_range_override: 1,
+            audio_passthrough: true,
+        };
+        let bytes = serialize_importer_prefs(&prefs);
+        assert_eq!(parse_importer_prefs(&bytes), Some(prefs));
+        // Foreign/truncated buffers are rejected.
+        assert_eq!(parse_importer_prefs(&[0u8; 20]), None);
+        assert_eq!(parse_importer_prefs(&bytes[..10]), None);
+        assert_eq!(
+            parse_importer_prefs(&serialize_importer_prefs(&ImporterPrefs::default())),
+            Some(ImporterPrefs::default())
+        );
     }
 
     #[test]

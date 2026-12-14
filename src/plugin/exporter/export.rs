@@ -6,6 +6,10 @@ use crate::*;
 const FOURCC_AV1: u32 = u32::from_be_bytes(*b"NukA");
 const FOURCC_VP9: u32 = u32::from_be_bytes(*b"Nuk9");
 const FOURCC_VP8: u32 = u32::from_be_bytes(*b"Nuk8"); // Default fallback (must match startup.rs)
+const FOURCC_H264: u32 = u32::from_be_bytes(*b"NukH");
+const FOURCC_HEVC: u32 = u32::from_be_bytes(*b"NukV");
+const FOURCC_GIF: u32 = u32::from_be_bytes(*b"NukG");
+const FOURCC_WEBP: u32 = u32::from_be_bytes(*b"NukW");
 const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
 const MULTIPASS_HARDWARE_PASSES: i32 = 1;
 
@@ -23,6 +27,18 @@ fn channel_count_from_type(channel_type: i32) -> i32 {
 
 /// Map the audio codec dropdown choice (0=AAC, 1=Opus, 2=PCM, 3=FLAC) and
 /// container to an FFmpeg encoder name. WebM only accepts Opus-family audio.
+/// Target File Size mode: video bitrate (bps) that fills `size_mb` over
+/// `duration_sec` after audio bitrate and ~5% muxing overhead, floored at
+/// 300 kbps so tiny targets still produce a playable file.
+pub(crate) fn target_file_size_bitrate(size_mb: f64, duration_sec: f64, audio_bitrate_bps: f64) -> i64 {
+    const MIN_VIDEO_BPS: f64 = 300_000.0;
+    if size_mb <= 0.0 || duration_sec <= 0.0 {
+        return MIN_VIDEO_BPS as i64;
+    }
+    let total_bps = size_mb * 8_000_000.0 / duration_sec / 1.05;
+    (total_bps - audio_bitrate_bps.max(0.0)).max(MIN_VIDEO_BPS) as i64
+}
+
 fn audio_codec_name_for(choice: i32, container: i32) -> &'static str {
     if container == 7 {
         "opus"
@@ -173,8 +189,16 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 0 // AV1
                             } else if export_rec.fileType == FOURCC_VP9 {
                                 1 // VP9
+                            } else if export_rec.fileType == FOURCC_H264 {
+                                3 // H.264
+                            } else if export_rec.fileType == FOURCC_HEVC {
+                                4 // HEVC
+                            } else if export_rec.fileType == FOURCC_GIF {
+                                5 // GIF
+                            } else if export_rec.fileType == FOURCC_WEBP {
+                                6 // WebP
                             } else {
-                                2 // VP8
+                                2 // VP8 (fallback)
                             };
                             let mut encoder_choice = 0;
                             let mut width = 1920;
@@ -197,6 +221,13 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut tier = 0;
                             let mut colorspace = 0;
                             let mut include_alpha = false;
+                            let mut gif_max_colors = 256;
+                            let mut gif_dither = 0;
+                            let mut gif_loop_count = 0;
+                            let mut webp_quality = 80.0;
+                            let webp_lossless: bool; // assigned from params below
+                            let mut webp_loop_count = 0;
+                            let mut target_file_size_mb = 25.0;
                             let mut film_grain = 0.0;
                             let mut custom_flags = String::new();
                             
@@ -256,6 +287,13 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 multiplexer_choice = get_int_param(param_suite, pid, 0, b"ADBEExporterMultiplexerDropdown\0", multiplexer_choice);
                                 colorspace = get_int_param(param_suite, pid, 0, b"NukeVideoColorSpace\0", colorspace);
                                 include_alpha = get_int_param(param_suite, pid, 0, b"NukeIncludeAlpha\0", if include_alpha { 1 } else { 0 }) != 0;
+                                gif_max_colors = get_int_param(param_suite, pid, 0, b"NukeGifMaxColors\0", gif_max_colors).clamp(2, 256);
+                                gif_dither = get_int_param(param_suite, pid, 0, b"NukeGifDither\0", gif_dither).clamp(0, 3);
+                                gif_loop_count = get_int_param(param_suite, pid, 0, b"NukeGifLoop\0", gif_loop_count).clamp(0, 65535);
+                                webp_quality = get_float_param(param_suite, pid, 0, b"NukeWebPQuality\0", webp_quality).clamp(0.0, 100.0);
+                                webp_lossless = get_int_param(param_suite, pid, 0, b"NukeWebPLossless\0", 0) != 0;
+                                webp_loop_count = get_int_param(param_suite, pid, 0, b"NukeWebPLoop\0", webp_loop_count).clamp(0, 65535);
+                                target_file_size_mb = get_float_param(param_suite, pid, 0, b"NukeTargetFileSizeMB\0", target_file_size_mb);
 
                                 let mut flags_val: exParamValues = core::mem::zeroed();
                                 if let Some(get_param_value) = param_suite.GetParamValue
@@ -288,6 +326,26 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 5 => 320000,
                                 _ => 128000,
                             };
+
+                            // Target File Size mode (4): derive the video
+                            // bitrate from size/duration, then encode as CBR.
+                            let encoder_bitrate_mode = if bitrate_mode == 4 {
+                                let duration_sec = (export_rec.endTime - export_rec.startTime) as f64
+                                    / 254_016_000_000.0;
+                                target_bitrate = target_file_size_bitrate(
+                                    target_file_size_mb,
+                                    duration_sec,
+                                    audio_bitrate as f64,
+                                ) as f64
+                                    / 1_000_000.0;
+                                crate::log_debug!(
+                                    "Export target file size: {} MB over {:.2}s -> video bitrate {:.3} Mbps",
+                                    target_file_size_mb, duration_sec, target_bitrate
+                                );
+                                0
+                            } else {
+                                bitrate_mode
+                            };
                             
                             log_debug(&format!("params: codec: {}, enc: {}, size: {}x{}, br: {}, sr: {}, ch: {}, container: {}", codec_choice, encoder_choice, width, height, target_bitrate, sample_rate, channels, container_choice));
                             
@@ -308,6 +366,18 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                  (1, 3) => &["libvpx-vp9"], // AMD (fallback to CPU if AMF VP9 is unavailable)
                                  (1, 4) => &["libvpx-vp9"], // Intel (fallback to CPU: vp9_qsv not built)
                                  (2, _) => &["libvpx"],     // VP8
+                                 (3, 0) => &["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox", "libx264"],
+                                 (3, 1) => &["libx264"], // CPU
+                                 (3, 2) => &["h264_nvenc"],
+                                 (3, 3) => &["h264_amf"],
+                                 (3, 4) => &["h264_qsv"],
+                                 (4, 0) => &["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox", "libx265"],
+                                 (4, 1) => &["libx265"], // CPU
+                                 (4, 2) => &["hevc_nvenc"],
+                                 (4, 3) => &["hevc_amf"],
+                                 (4, 4) => &["hevc_qsv"],
+                                 (5, _) => &["gif"],
+                                 (6, _) => &["libwebp_anim"],
                                  _ => &["libaom-av1"],
                              };
 
@@ -461,7 +531,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         audio_codec,
                                                         sample_rate as i32,
                                                         channels,
-                                                        bitrate_mode,
+                                                        encoder_bitrate_mode,
                                                         (max_bitrate * 1000000.0) as i64,
                                                         audio_bitrate,
                                                         gop_size,
@@ -482,6 +552,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         encoder_pass,
                                                         current_stats_in,
                                                         include_alpha,
+                                                        gif_max_colors,
+                                                        gif_dither,
+                                                        gif_loop_count,
+                                                        webp_quality,
+                                                        webp_lossless,
+                                                        webp_loop_count,
                                                     ) {
                                                         Ok(enc) => {
                                                             selected_vcodec = Some(candidate);
@@ -518,7 +594,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     audio_codec,
                                                     sample_rate as i32,
                                                     channels,
-                                                    bitrate_mode,
+                                                    encoder_bitrate_mode,
                                                     (max_bitrate * 1000000.0) as i64,
                                                     audio_bitrate,
                                                     gop_size,
@@ -539,6 +615,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     pass_num,
                                                     current_stats_in,
                                                     include_alpha,
+                                                    gif_max_colors,
+                                                    gif_dither,
+                                                    gif_loop_count,
+                                                    webp_quality,
+                                                    webp_lossless,
+                                                    webp_loop_count,
                                                 );
                                             }
 
@@ -903,7 +985,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
 
 #[cfg(test)]
 mod tests {
-    use super::audio_codec_name_for;
+    use super::{audio_codec_name_for, target_file_size_bitrate};
 
     #[test]
     fn audio_codec_name_mapping() {
@@ -914,5 +996,19 @@ mod tests {
         // WebM always Opus regardless of choice.
         assert_eq!(audio_codec_name_for(3, 7), "opus");
         assert_eq!(audio_codec_name_for(0, 7), "opus");
+    }
+
+    #[test]
+    fn target_file_size_bitrate_math() {
+        // 25 MB over 60 s with 128 kbps audio:
+        // (25e6*8/60/1.05 - 128000) ~= 3.04 Mbps.
+        let bps = target_file_size_bitrate(25.0, 60.0, 128_000.0);
+        assert!((bps - 3_046_603).abs() < 2_000, "got {bps}");
+        // Floor kicks in for absurd targets.
+        assert_eq!(target_file_size_bitrate(0.001, 3600.0, 128_000.0), 300_000);
+        assert_eq!(target_file_size_bitrate(25.0, 0.0, 128_000.0), 300_000);
+        // Larger file -> proportionally larger bitrate.
+        let big = target_file_size_bitrate(50.0, 60.0, 128_000.0);
+        assert!(big > bps);
     }
 }

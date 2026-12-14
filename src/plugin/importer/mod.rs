@@ -9,6 +9,7 @@ use crate::importer::image::handle_import_image;
 use crate::importer::audio::handle_import_audio;
 
 pub mod types;
+pub mod prefs;
 pub mod format;
 pub mod info;
 pub mod file;
@@ -34,6 +35,7 @@ pub unsafe fn handle_import_selector(
                 (*import_info).setupOnDblClk = 0;
                 (*import_info).priority = 500;
                 (*import_info).canProvidePeakAudio = 0;
+                (*import_info).hasPersistentData = 1;
                 (*import_info).canAsync = 1;
                 (*import_info).keepLoaded = 1;
                 crate::log_debug!("imInit: checking should_avoid_audio_conform()");
@@ -59,6 +61,9 @@ pub unsafe fn handle_import_selector(
         PrImporterSelector_imGetSupports7 => malSupports7 as prMALError,
         PrImporterSelector_imGetSupports8 => malSupports8 as prMALError,
         PrImporterSelector_imGetSupportsPerInstancePrefs => malSupportsPerInstancePrefs as prMALError,
+        PrImporterSelector_imGetPrefs8 => crate::importer::prefs::handle_get_prefs8(_std_parms, param1, param2),
+        PrImporterSelector_imGetInstancePrefs => crate::importer::prefs::handle_get_instance_prefs(_std_parms, param1, param2),
+        PrImporterSelector_imGetMetaData => crate::importer::prefs::handle_get_meta_data(_std_parms, param1, param2),
         _ => PrImporterReturnValue_imUnsupported as prMALError,
     }
 }

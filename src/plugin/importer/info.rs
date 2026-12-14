@@ -62,6 +62,24 @@ pub(crate) fn alpha_mode_is_one(value: Option<&str>) -> bool {
     value == Some("1")
 }
 
+/// Display name for an enumerated audio track: stream title/language from
+/// container metadata plus codec name, falling back to "Audio Track N".
+pub(crate) fn format_audio_track_name(
+    title: Option<&str>,
+    language: Option<&str>,
+    codec: &str,
+    ordinal: usize,
+) -> String {
+    let base = title
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| language.filter(|s| !s.trim().is_empty()));
+    match base {
+        Some(b) if !codec.is_empty() => format!("{} [{}]", b.trim(), codec),
+        Some(b) => b.trim().to_string(),
+        None => fallback_stream_name(true, ordinal),
+    }
+}
+
 pub(crate) fn fallback_stream_name(is_audio: bool, index_in_type: usize) -> String {
     if is_audio {
         format!("Audio Track {}", index_in_type + 1)
@@ -285,7 +303,15 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         let audio_codec_par = (*audio_stream).codecpar;
         
         file_info.hasAudio = 1;
-        file_info.audInfo.numChannels = crate::utils::importer::output_channels((*audio_codec_par).ch_layout.nb_channels) as i32;
+        let raw_channels = (*audio_codec_par).ch_layout.nb_channels;
+        let host_passthrough = crate::importer::types::parse_importer_prefs_ptr(file_info.prefs)
+            .map(|p| p.audio_passthrough)
+            .unwrap_or(false);
+        file_info.audInfo.numChannels = if host_passthrough {
+            raw_channels
+        } else {
+            crate::utils::importer::output_channels(raw_channels) as i32
+        };
         file_info.audInfo.sampleRate = (*audio_codec_par).sample_rate as f32;
         file_info.audInfo.sampleType = PrAudioSampleType_kPrAudioSampleType_32BitFloat;
         
@@ -323,10 +349,18 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     let mut stream_name = String::new();
     if (stream_idx > 0 || video_stream_idx == -1) && audio_stream_idx != -1 {
         let astream = *(*fmt_ctx).streams.add(audio_stream_idx as usize);
-        stream_name = stream_metadata_value(astream, "title")
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| stream_metadata_value(astream, "language").filter(|s| !s.trim().is_empty()))
-            .unwrap_or_else(|| fallback_stream_name(true, stream_idx as usize));
+        let acodec_name_ptr = avcodec_get_name((*(*astream).codecpar).codec_id);
+        let acodec_name = if acodec_name_ptr.is_null() {
+            String::new()
+        } else {
+            std::ffi::CStr::from_ptr(acodec_name_ptr).to_string_lossy().into_owned()
+        };
+        stream_name = format_audio_track_name(
+            stream_metadata_value(astream, "title").as_deref(),
+            stream_metadata_value(astream, "language").as_deref(),
+            &acodec_name,
+            stream_idx as usize,
+        );
     }
     if !stream_name.is_empty() {
         crate::str_to_utf16(&stream_name, core::ptr::addr_of_mut!(file_info.streamName) as *mut _, 256);
@@ -392,6 +426,26 @@ mod tests {
         assert!(!alpha_mode_is_one(Some("0")));
         assert!(!alpha_mode_is_one(Some("true")));
         assert!(!alpha_mode_is_one(None));
+    }
+
+    #[test]
+    fn audio_track_name_formatting() {
+        assert_eq!(
+            format_audio_track_name(Some("Game Audio"), None, "opus", 0),
+            "Game Audio [opus]"
+        );
+        assert_eq!(
+            format_audio_track_name(None, Some("Japanese"), "flac", 1),
+            "Japanese [flac]"
+        );
+        assert_eq!(
+            format_audio_track_name(None, None, "aac", 2),
+            "Audio Track 3"
+        );
+        assert_eq!(
+            format_audio_track_name(Some("  "), Some(""), "", 0),
+            "Audio Track 1"
+        );
     }
 
     #[test]

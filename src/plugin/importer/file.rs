@@ -99,6 +99,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     let mut hw_device_ctx: *mut AVBufferRef = ptr::null_mut();
     let mut bit_depth: u8 = 8;
     let mut hw_unsupported_profile = false;
+    let prefs = crate::utils::importer::default_importer_prefs();
 
     // Audio-only files (e.g. Opus with cover art) are valid: skip the video
     // decoder and worker in that case.
@@ -186,7 +187,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
 
     let mut chosen_hw_name = "disabled (software fallback)";
 
-    if crate::utils::importer::is_gpu_acceleration_enabled() && !has_alpha && !hw_unsupported_profile {
+    if crate::utils::importer::is_gpu_acceleration_enabled() && !prefs.force_software && !has_alpha && !hw_unsupported_profile {
         #[cfg(target_os = "macos")]
         {
             let err = av_hwdevice_ctx_create(
@@ -424,6 +425,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         }),
         hw_device_ctx,
         bit_depth,
+        prefs,
         last_decoded_frame: Mutex::new(-999999),
         temp_bgra64_buffer: Mutex::new(Vec::new()),
         sws_cache: Mutex::new(None),

@@ -1,12 +1,16 @@
 [package]
 name = "NukeAV"
-version = "4.2.0"
+version = "5.1.0"
 edition = "2024"
 build = "build.rs"
 
 [lib]
 name = "NukeAV"
-crate-type = ["cdylib"]
+# rlib in addition to cdylib so the bench binary can depend on the lib
+# (and inherit its build-script link directives). Doctests are disabled:
+# the generated FFmpeg bindings contain code-like doc comments.
+crate-type = ["cdylib", "rlib"]
+doctest = false
 
 [dependencies]
 libc = "0.2"

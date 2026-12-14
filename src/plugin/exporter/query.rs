@@ -362,6 +362,8 @@ pub(crate) fn validate_codec_container(
     let nuk_a = u32::from_be_bytes(*b"NukA");
     let nuk_8 = u32::from_be_bytes(*b"Nuk8");
     let nuk_9 = u32::from_be_bytes(*b"Nuk9");
+    let nuk_h = u32::from_be_bytes(*b"NukH");
+    let nuk_v = u32::from_be_bytes(*b"NukV");
     let is_mov = matches!(container, 4..=6);
     if file_type == nuk_8 {
         if container != 0 && container != 7 {
@@ -381,7 +383,17 @@ pub(crate) fn validate_codec_container(
         if colorspace == 3 && encoder_choice != 1 {
             return Some(OutputSettingsError::InvalidPixelFormat);
         }
+    } else if file_type == nuk_h || file_type == nuk_v {
+        // H.264/HEVC: WebM muxer carries only VP8/VP9/AV1 video here;
+        // MP4/MOV/Matroska are fine. No alpha plane in this pipeline.
+        if container == 7 {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+        if colorspace == 3 {
+            return Some(OutputSettingsError::InvalidPixelFormat);
+        }
     }
+    // GIF/WebP exporters force their own muxer regardless of container choice.
     None
 }
 
@@ -470,6 +482,26 @@ mod tests {
                 assert_eq!(validate_codec_container(f, c, 0, 0), None);
             }
         }
+    }
+
+    #[test]
+    fn h264_hevc_container_rules() {
+        for f in [ft(b"NukH"), ft(b"NukV")] {
+            assert_eq!(
+                validate_codec_container(f, 7, 0, 0),
+                Some(OutputSettingsError::IncompatibleVideoCodec)
+            );
+            for c in [0, 1, 2, 3, 4, 5, 6] {
+                assert_eq!(validate_codec_container(f, c, 0, 0), None);
+            }
+            assert_eq!(
+                validate_codec_container(f, 1, 3, 0),
+                Some(OutputSettingsError::InvalidPixelFormat)
+            );
+        }
+        // GIF/WebP: muxer forced by encoder, container choice irrelevant.
+        assert_eq!(validate_codec_container(ft(b"NukG"), 0, 0, 0), None);
+        assert_eq!(validate_codec_container(ft(b"NukW"), 7, 0, 0), None);
     }
 
     #[test]

@@ -89,6 +89,12 @@ pub struct FFmpegEncoder {
     audio_sample_fmt: AVSampleFormat,
     audio_frame_size: usize,
     has_audio: bool,
+
+    // Animated GIF manual palette quantization (see gif.rs).
+    is_gif: bool,
+    gif_quantizer: Option<crate::exporter::gif::PaletteQuantizer>,
+    gif_max_colors: usize,
+    gif_dither: i32,
 }
 
 /// Short name of the output format selected for `fmt_ctx` (e.g. "mp4").
@@ -204,6 +210,12 @@ impl FFmpegEncoder {
         pass: i32,
         stats_in: Option<&[u8]>,
         include_alpha: bool,
+        gif_max_colors: i32,
+        gif_dither: i32,
+        gif_loop_count: i32,
+        webp_quality: f64,
+        webp_lossless: bool,
+        webp_loop_count: i32,
     ) -> Result<Self, String> {
         let c_output_path = CString::new(output_path).map_err(|_| "Invalid path")?;
         let c_vcodec_name = CString::new(vcodec_name).map_err(|_| "Invalid codec name")?;
@@ -225,6 +237,10 @@ impl FFmpegEncoder {
         // consistent with the actual container.
         let c_format_name: Option<CString> = if analyzing_pass {
             Some(CString::new("null").unwrap())
+        } else if vcodec_name == "gif" {
+            Some(CString::new("gif").unwrap())
+        } else if vcodec_name.contains("webp") {
+            Some(CString::new("webp").unwrap())
         } else {
             match container_choice {
                 0 => Some(CString::new("matroska").unwrap()),
@@ -294,6 +310,9 @@ impl FFmpegEncoder {
             (*codec_ctx).sample_aspect_ratio = AVRational { num: par_num, den: par_den };
         }
         
+        let is_gif = vcodec_name == "gif";
+        let is_webp = vcodec_name.contains("webp");
+
         // Include-alpha is only wired for VP9/VP8 into WebM (Matroska
         // BlockAdditional alpha); other combinations stay opaque.
         let want_alpha = include_alpha
@@ -303,7 +322,9 @@ impl FFmpegEncoder {
         // Pick the best pixel format supported by this specific encoder.
         // Hardware encoders (av1_amf, av1_nvenc, av1_qsv) require p010le for 10-bit
         // and prefer nv12 for 8-bit, whereas software encoders use yuv420p10le / yuv420p.
-        let preferred_fmts: &[AVPixelFormat] = if want_alpha {
+        let preferred_fmts: &[AVPixelFormat] = if is_gif || is_webp {
+            &[AV_PIX_FMT_BGRA, AV_PIX_FMT_ARGB, AV_PIX_FMT_YUVA420P, AV_PIX_FMT_RGBA]
+        } else if want_alpha {
             &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P]
         } else if colorspace == 1 || colorspace == 2 {
             if vcodec_name.contains("nvenc") || vcodec_name.contains("amf") || vcodec_name.contains("qsv") {
@@ -602,6 +623,13 @@ impl FFmpegEncoder {
             // the private "crf" option above (FFmpeg 9.1 has no ctx field).
             if vcodec_name.contains("svtav1") {
                 av_opt_set((*codec_ctx).priv_data, CString::new("preset").unwrap().as_ptr(), CString::new(svt_preset_str(preset)).unwrap().as_ptr(), 0);
+            }
+
+            // WebP: quality/lossless private options.
+            if vcodec_name.contains("webp") {
+                let q = format!("{}", webp_quality.round().clamp(0.0, 100.0) as i32);
+                av_opt_set((*codec_ctx).priv_data, CString::new("quality").unwrap().as_ptr(), CString::new(q).unwrap().as_ptr(), 0);
+                av_opt_set((*codec_ctx).priv_data, CString::new("lossless").unwrap().as_ptr(), CString::new(if webp_lossless { "1" } else { "0" }).unwrap().as_ptr(), 0);
             }
 
             // libvpx alpha needs alt-ref frames disabled or alpha is dropped.
@@ -1047,6 +1075,19 @@ impl FFmpegEncoder {
             let opt_val = CString::new(flags).unwrap();
             av_dict_set(&mut muxer_opts, opt_key.as_ptr(), opt_val.as_ptr(), 0);
         }
+        // Animation loop count (0 = infinite) for GIF/WebP muxers.
+        let loop_count = if is_gif {
+            Some(gif_loop_count)
+        } else if is_webp {
+            Some(webp_loop_count)
+        } else {
+            None
+        };
+        if let Some(loop_n) = loop_count {
+            let opt_key = CString::new("loop").unwrap();
+            let opt_val = CString::new(format!("{}", loop_n.clamp(0, 65535))).unwrap();
+            av_dict_set(&mut muxer_opts, opt_key.as_ptr(), opt_val.as_ptr(), 0);
+        }
 
         (*stream).time_base = (*codec_ctx).time_base;
         (*stream).sample_aspect_ratio = (*codec_ctx).sample_aspect_ratio;
@@ -1173,6 +1214,10 @@ impl FFmpegEncoder {
             audio_sample_fmt,
             audio_frame_size,
             has_audio: audio_enabled,
+            is_gif,
+            gif_quantizer: None,
+            gif_max_colors: gif_max_colors.clamp(2, 256) as usize,
+            gif_dither,
         })
     }
 
@@ -1239,6 +1284,31 @@ impl FFmpegEncoder {
                 (*self.frame).data.as_mut_ptr(),
                 (*self.frame).linesize.as_mut_ptr(),
             );
+
+            // GIF: quantize the BGRA frame onto a fixed palette built from
+            // the first frame (median cut + configured dithering).
+            if self.is_gif {
+                let gw = (*self.frame).width as usize;
+                let gh = (*self.frame).height as usize;
+                let stride = (*self.frame).linesize[0].unsigned_abs() as usize;
+                let data0 = (*self.frame).data[0];
+                if self.gif_quantizer.is_none() && !data0.is_null() {
+                    let mut samples: Vec<[u8; 3]> = Vec::new();
+                    for y in (0..gh).step_by(4) {
+                        for x in (0..gw).step_by(16) {
+                            let px = data0.add(y * stride + x * 4);
+                            if *px.add(3) >= 128 {
+                                samples.push([*px.add(2), *px.add(1), *px]);
+                            }
+                        }
+                    }
+                    let palette = crate::exporter::gif::median_cut_palette(&samples, self.gif_max_colors);
+                    self.gif_quantizer = Some(crate::exporter::gif::PaletteQuantizer::new(palette, self.gif_dither));
+                }
+                if let Some(q) = self.gif_quantizer.as_mut() {
+                    q.process_frame(data0, gw, gh, stride);
+                }
+            }
 
             (*self.frame).pts = self.video_pts;
             self.video_pts += 1;

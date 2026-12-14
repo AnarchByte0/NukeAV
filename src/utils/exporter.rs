@@ -230,6 +230,34 @@ impl<'a> UIBuilder<'a> {
         }
     }
 
+    /// Read-only info line: empty label, disabled string control showing `text`.
+    pub fn add_readonly_info(&self, parent_id: &[u8], param_id: &[u8], text: &str) {
+        if let Some(add_param) = self.suite.AddParam {
+            unsafe {
+                let mut param_info: exNewParamInfo = core::mem::zeroed();
+                param_info.structVersion = 1;
+
+                let id_len = param_id.len().min(255);
+                for (i, &b) in param_id.iter().enumerate().take(id_len) { param_info.identifier[i] = b as c_char; }
+                param_info.identifier[id_len] = 0;
+
+                param_info.paramType = exParamType_exParamType_string;
+                param_info.flags = 0;
+                param_info.paramValues.disabled = 1;
+
+                let string_ptr = core::ptr::addr_of_mut!(param_info.paramValues.paramString) as *mut prUTF16Char;
+                crate::str_to_utf16(text, string_ptr, 256);
+
+                add_param(
+                    self.plugin_id,
+                    self.group_index,
+                    parent_id.as_ptr() as *const c_char,
+                    &param_info
+                );
+            }
+        }
+    }
+
     pub fn add_dropdown_item(&self, param_id: &[u8], value: i32, name: &str) {
         if let Some(add_constrained_pair) = self.suite.AddConstrainedValuePair {
             unsafe {

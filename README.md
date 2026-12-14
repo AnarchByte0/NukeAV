@@ -42,8 +42,8 @@ NukeAV is a **free, open-source** alternative to paid Adobe FFmpeg plugins such 
 
 | Feature | Import (Decode) | Export (Encode) |
 | :--- | :--- | :--- |
-| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8** (incl. WebM alpha via `libvpx`), **H.264 / HEVC** (`.mkv`/`.webm`), **FFV1**, **Ut Video**, **MagicYUV**, **HuffYUV**, **ProRes**, **DNxHD**, MPEG-2/4, VC-1/WMV3, Theora, MJPEG | **AV1** (NVENC, AMF, QSV, **SVT-AV1**, `libaom`), **VP9**, **VP8** |
-| **Containers** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.mp4`, `.mov` *(MP4/MOV: AV1/VP9/VP8 only — Adobe's native H.264/HEVC importer is never hijacked)* | `.mp4` (faststart), `.mkv`, `.webm`, `.3gp` |
+| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8** (incl. WebM alpha via `libvpx`), **H.264 / HEVC** (`.mkv`/`.webm`), **FFV1**, **Ut Video**, **MagicYUV**, **HuffYUV**, **ProRes**, **DNxHD**, MPEG-2/4, VC-1/WMV3, Theora, MJPEG, animated **WebP / APNG** (alpha) | **AV1** (NVENC, AMF, QSV, **SVT-AV1**, `libaom`), **VP9**, **VP8**, **H.264 / HEVC** (NVENC/AMF/QSV/VideoToolbox, `libx264`/`libx265` true CRF), animated **GIF** & **WebP** |
+| **Containers** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.webp`, `.apng`, `.mp4`, `.mov` *(MP4/MOV: AV1/VP9/VP8 only — Adobe's native H.264/HEVC importer is never hijacked)* | `.mp4` (faststart), `.mkv`, `.webm`, `.3gp`, `.gif`, `.webp` |
 | **Audio Codecs** | AAC, Opus, AC3 / E-AC3, DTS, TrueHD, MP3 / MP2, FLAC, Vorbis, ALAC, WMA, PCM (`swresample`, 5.1/7.1 downmixed to stereo) | **AAC**, **Opus**, **PCM** (`pcm_s16le`), **FLAC** |
 | **Audio-Only & Multi-Track** | `.opus`, `.ogg`/`.oga`, `.flac`, `.ac3`, `.eac3`, `.dts`, `.dtshd`, `.mp3`, `.mka` — multi-track files expose **every audio track** as its own stream | — |
 | **GPU Acceleration** | **D3D11VA** & **CUDA** (Windows), **VideoToolbox** (macOS), automatic software fallback for unsupported profiles (Hi10P, 4:2:2/4:4:4) | **NVENC** (NVIDIA), **AMF** (AMD), **QSV** (Intel) |
@@ -93,8 +93,9 @@ No compilation or external FFmpeg install is required — grab the pre-built plu
   * **GPU Preference Sync:** Respects Premiere Pro's global GPU acceleration toggle.
   * **Sequence Auto-Fill:** Pre-fills default export width, height, and FPS from your active sequence.
 * **OBS-Style Exporter Controls:**
-  * **Encoders:** Hardware **NVENC / AMF / QSV** + high-speed software **SVT-AV1** (`preset 0–13`), `libaom-av1`, `libvpx-vp9`, and `libvpx`.
-  * **Rate Control:** CBR, CQP, VBR, and VBR Target Quality with dynamic UI fields.
+  * **Encoders:** Hardware **NVENC / AMF / QSV / VideoToolbox** (macOS) + high-speed software **SVT-AV1** (`preset 0–13`), `libaom-av1`, `libvpx-vp9`, `libvpx`, `libx264`/`libx265` (true CRF), plus animated **GIF** (palette + dither) and **WebP** exporters.
+  * **Rate Control:** CBR, CQP, VBR, VBR Target Quality, and **Target File Size** (auto-computes video bitrate from duration + audio bitrate for Discord/Telegram-sized outputs) with dynamic UI fields.
+  * **Decode Benchmark:** `cargo run --release --bin bench -- <file> [frames]` prints sustained decode FPS (ms/frame) for performance tracking.
   * **Tuning & Muxing:** Presets, Tuning, Multipass (Single Pass, 2-Pass Quarter/Full), Look-Ahead, Adaptive Quantization, B-Frames, Film Grain synthesis, WebM Alpha, Custom FFmpeg flags (`key=val`), and `MP4` / `MKV` / `WebM` / `3GP` / `None` multiplexers.
 
 ---

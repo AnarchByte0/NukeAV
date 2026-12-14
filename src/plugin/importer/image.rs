@@ -587,7 +587,12 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             let matrix = importer_sws_matrix(params.colorspace, params.src_w);
             let coeffs = sws_getCoefficients(matrix);
             if !coeffs.is_null() {
-                let src_range = if params.color_range == AVCOL_RANGE_JPEG as i32 { 1 } else { 0 };
+                // Per-clip prefs override: 0=limited, 1=full, 2=auto (frame tags).
+                let src_range = match shared.prefs.color_range_override {
+                    0 => 0,
+                    1 => 1,
+                    _ => if params.color_range == AVCOL_RANGE_JPEG as i32 { 1 } else { 0 },
+                };
                 sws_setColorspaceDetails(ctx, coeffs, src_range, coeffs, 1, 0, 1 << 16, 1 << 16);
             }
             *sws_guard = Some(CachedSws { ctx, params });

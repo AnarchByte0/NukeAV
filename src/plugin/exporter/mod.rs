@@ -7,6 +7,7 @@ use crate::exporter::export::handle_export;
 use crate::exporter::params::handle_generate_default_params;
 
 pub mod startup;
+pub mod gif;
 pub mod params;
 pub mod query;
 pub mod export;

@@ -124,6 +124,20 @@ pub unsafe fn handle_get_ind_format(param1: *mut c_void, param2: *mut c_void) ->
         }
         format_rec.flags = 0;
         malNoError as prMALError
+    } else if index == 13 {
+        format_rec.filetype = i32::from_be_bytes(*b"WEBP");
+        copy_c_str("WebP Image (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("webp", &mut format_rec.FormatShortName);
+        copy_c_str("webp", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 14 {
+        format_rec.filetype = i32::from_be_bytes(*b"APNG");
+        copy_c_str("Animated PNG (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("apng", &mut format_rec.FormatShortName);
+        copy_c_str("apng", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
     } else {
         imBadFormatIndex as prMALError
     }

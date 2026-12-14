@@ -206,6 +206,49 @@ pub fn should_avoid_audio_conform() -> bool {
     true // default fallback
 }
 
+/// Parse per-clip importer prefs from config.txt content.
+/// Keys: `force_software_decode=true|false`, `audio_passthrough=true|false`,
+/// `color_range=auto|limited|full`. Unknown/malformed lines are ignored.
+pub fn prefs_from_config_text(content: &str) -> crate::importer::types::ImporterPrefs {
+    let mut prefs = crate::importer::types::ImporterPrefs::default();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let (key, value) = (key.trim(), value.trim());
+        match (key, value) {
+            ("force_software_decode", "true") => prefs.force_software = true,
+            ("force_software_decode", "false") => prefs.force_software = false,
+            ("audio_passthrough", "true") => prefs.audio_passthrough = true,
+            ("audio_passthrough", "false") => prefs.audio_passthrough = false,
+            ("color_range", "limited") => prefs.color_range_override = 0,
+            ("color_range", "full") => prefs.color_range_override = 1,
+            ("color_range", "auto") => prefs.color_range_override = 2,
+            _ => {}
+        }
+    }
+    prefs
+}
+
+/// Default per-clip importer prefs from NukeAV/config.txt (if present).
+pub fn default_importer_prefs() -> crate::importer::types::ImporterPrefs {
+    let appdata = if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok()
+    } else {
+        std::env::var("HOME").ok().map(|h| format!("{h}/Library/Application Support"))
+    };
+    let Some(dir) = appdata else {
+        return crate::importer::types::ImporterPrefs::default();
+    };
+    let path = PathBuf::from(dir).join("NukeAV").join("config.txt");
+    match std::fs::read_to_string(path) {
+        Ok(content) => prefs_from_config_text(&content),
+        Err(_) => crate::importer::types::ImporterPrefs::default(),
+    }
+}
+
 /// Number of audio channels handed to the host. Multichannel (5.1/7.1) sources
 /// are downmixed to stereo: After Effects mixes in stereo, and AE/PPro both
 /// accept a stereo clip from any layout.
@@ -259,6 +302,8 @@ pub fn is_supported_import_codec(path: &str, codec_name: &str) -> bool {
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
+        Some("webp") => codec_name == "webp",
+        Some("apng") => codec_name == "apng",
         Some(
             "mkv" | "webm" | "mka" | "ts" | "m2ts" | "flv" | "avi" | "asf" | "wmv" | "ogv",
         ) => is_open_container_codec(codec_name),
@@ -269,6 +314,23 @@ pub fn is_supported_import_codec(path: &str, codec_name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prefs_from_config_text_parsing() {
+        let p = prefs_from_config_text(
+            "# comment\nforce_software_decode=true\naudio_passthrough=true\ncolor_range=full\nunknown_key=true\n",
+        );
+        assert!(p.force_software);
+        assert!(p.audio_passthrough);
+        assert_eq!(p.color_range_override, 1);
+
+        let p2 = prefs_from_config_text("color_range=limited\n");
+        assert_eq!(p2.color_range_override, 0);
+        assert!(!p2.force_software);
+
+        let p3 = prefs_from_config_text("");
+        assert_eq!(p3.color_range_override, 2);
+    }
 
     #[test]
     fn output_channels_clamps_and_downmixes() {
@@ -300,6 +362,14 @@ mod tests {
         assert!(!is_supported_import_codec("clip.mp4", "ffv1"));
         assert!(!is_supported_import_codec("clip.mov", "mpeg2video"));
         assert!(!is_supported_import_codec("clip.mp4", "prores"));
+    }
+
+    #[test]
+    fn supported_import_codec_webp_apng() {
+        assert!(is_supported_import_codec("anim.webp", "webp"));
+        assert!(!is_supported_import_codec("anim.webp", "vp9"));
+        assert!(is_supported_import_codec("anim.apng", "apng"));
+        assert!(!is_supported_import_codec("anim.apng", "png"));
     }
 
     #[test]

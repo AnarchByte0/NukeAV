@@ -15,6 +15,23 @@ pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)
             (0, "Matroska Video (.mkv)"),
             (7, "WebM Video (.webm)"),
         ]
+    } else if file_type == u32::from_be_bytes(*b"NukH")
+        || file_type == u32::from_be_bytes(*b"NukV")
+        || file_type == u32::from_be_bytes(*b"NukG")
+        || file_type == u32::from_be_bytes(*b"NukW")
+    {
+        // H.264/HEVC support MOV natively; GIF/WebP muxers are forced by
+        // encoder name in ffmpeg.rs regardless of this choice.
+        &[
+            (0, "Matroska Video (.mkv)"),
+            (1, "MPEG-4 (.mp4)"),
+            (2, "Hybrid MP4 (.mp4)"),
+            (3, "Fragmented MP4 (.mp4)"),
+            (4, "QuickTime (.mov)"),
+            (5, "Hybrid MOV (.mov)"),
+            (6, "Fragmented MOV (.mov)"),
+            (7, "WebM Video (.webm)"),
+        ]
     } else {
         &[
             (0, "Matroska Video (.mkv)"),
@@ -76,6 +93,18 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             // 1. Video Settings
                             builder.add_group(ADBETopParamGroup, ADBEVideoTabGroup, "Video");
                             builder.add_group(ADBEVideoTabGroup, ADBEBasicVideoGroup, "Basic Video Settings");
+
+                            // Version banner (read-only info line)
+                            {
+                                let ff_ver = crate::ffmpeg_ffi::avformat_version();
+                                let banner = format!(
+                                    "NukeAV v{} (FFmpeg {}.{})",
+                                    env!("CARGO_PKG_VERSION"),
+                                    ff_ver >> 16,
+                                    (ff_ver >> 8) & 0xff
+                                );
+                                builder.add_readonly_info(ADBEBasicVideoGroup, b"NukeVersionBanner\0", &banner);
+                            }
 
                             // Frame Size presets using width and height as constrained value pairs
                             builder.add_int_param(ADBEBasicVideoGroup, ADBEVideoWidth, "Frame Width", default_width, 16, 8192);
@@ -198,6 +227,7 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown_item(ADBEVideoBitrateEncoding, 1, "Constant QP");
                             builder.add_dropdown_item(ADBEVideoBitrateEncoding, 2, "Variable Bitrate");
                             builder.add_dropdown_item(ADBEVideoBitrateEncoding, 3, "Variable Bitrate with Target Quality");
+                            builder.add_dropdown_item(ADBEVideoBitrateEncoding, 4, "Target File Size");
 
                             builder.add_float_param(encoder_settings_group, ADBEVideoTargetBitrate, "Target Bitrate [Mbps]", 10.0, 0.1, 300.0);
                             builder.add_float_param(encoder_settings_group, b"NukeVideoConstantQP\0", "Constant QP (CQ / CQP Value)", 30.0, 0.0, 63.0);
@@ -246,6 +276,23 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown_item(bframe_ref_id, 0, "Disabled");
                             builder.add_dropdown_item(bframe_ref_id, 1, "Each B-Frame");
                             builder.add_dropdown_item(bframe_ref_id, 2, "Middle B-Frame");
+
+                            // Target File Size (rate control mode 4)
+                            builder.add_float_param(encoder_settings_group, b"NukeTargetFileSizeMB\0", "Target File Size [MB]", 25.0, 1.0, 100000.0);
+
+                            // Animated GIF (visibility: GIF exporter only)
+                            builder.add_int_param(encoder_settings_group, b"NukeGifMaxColors\0", "GIF Max Colors", 256, 32, 256);
+                            builder.add_dropdown(encoder_settings_group, b"NukeGifDither\0", "GIF Dither", 0);
+                            builder.add_dropdown_item(b"NukeGifDither\0", 0, "Sierra 2-4A");
+                            builder.add_dropdown_item(b"NukeGifDither\0", 1, "Floyd-Steinberg");
+                            builder.add_dropdown_item(b"NukeGifDither\0", 2, "Bayer");
+                            builder.add_dropdown_item(b"NukeGifDither\0", 3, "None");
+                            builder.add_int_param(encoder_settings_group, b"NukeGifLoop\0", "GIF Loop Count (0=infinite)", 0, 0, 65535);
+
+                            // Animated WebP (visibility: WebP exporter only)
+                            builder.add_float_param(encoder_settings_group, b"NukeWebPQuality\0", "WebP Quality", 80.0, 0.0, 100.0);
+                            builder.add_bool_param(encoder_settings_group, b"NukeWebPLossless\0", "WebP Lossless", false);
+                            builder.add_int_param(encoder_settings_group, b"NukeWebPLoop\0", "WebP Loop Count (0=infinite)", 0, 0, 65535);
 
                             // 4. Codec Specific Settings (file_type declared above)
                             let nuka = u32::from_be_bytes(*b"NukA");
@@ -473,11 +520,22 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     
     set_hidden(b"NukeCustomFFmpegFlags\0", true); // Always hidden in UI
     
-    // rate_control: 0=CBR, 1=CQP, 2=VBR, 3=VBR-Q
-    set_hidden(ADBEVideoTargetBitrate, rate_control == 1 || rate_control == 3);
-    set_hidden(ADBEVideoMaxBitrate, rate_control == 0 || rate_control == 1);
+    // rate_control: 0=CBR, 1=CQP, 2=VBR, 3=VBR-Q, 4=Target File Size
+    set_hidden(ADBEVideoTargetBitrate, rate_control == 1 || rate_control == 3 || rate_control == 4);
+    set_hidden(ADBEVideoMaxBitrate, rate_control == 0 || rate_control == 1 || rate_control == 4);
     set_hidden(b"NukeVideoTargetQuality\0", rate_control != 3);
     set_hidden(b"NukeVideoConstantQP\0", rate_control != 1);
+    set_hidden(b"NukeTargetFileSizeMB\0", rate_control != 4);
+
+    // GIF/WebP params only apply to their own exporters.
+    let is_gif = file_type == u32::from_be_bytes(*b"NukG");
+    let is_webp = file_type == u32::from_be_bytes(*b"NukW");
+    set_hidden(b"NukeGifMaxColors\0", !is_gif);
+    set_hidden(b"NukeGifDither\0", !is_gif);
+    set_hidden(b"NukeGifLoop\0", !is_gif);
+    set_hidden(b"NukeWebPQuality\0", !is_webp);
+    set_hidden(b"NukeWebPLossless\0", !is_webp);
+    set_hidden(b"NukeWebPLoop\0", !is_webp);
 
     // Alpha checkbox: only VP9/VP8 with WebM container carries alpha here.
     let container = crate::exporter::query::get_int_param(
@@ -755,12 +813,21 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
         (3, "Free Lossless Audio (FLAC)"),
     ]);
 
+    // GIF Dither
+    rebuild_int_dropdown(b"NukeGifDither\0", &[
+        (0, "Sierra 2-4A"),
+        (1, "Floyd-Steinberg"),
+        (2, "Bayer"),
+        (3, "None"),
+    ]);
+
     // Rate Control
     rebuild_int_dropdown(ADBEVideoBitrateEncoding, &[
         (0, "Constant Bitrate"),
         (1, "Constant QP"),
         (2, "Variable Bitrate"),
         (3, "Variable Bitrate with Target Quality"),
+        (4, "Target File Size"),
     ]);
 
     // Presets
@@ -909,6 +976,12 @@ mod tests {
             let choices: Vec<i32> = container_choices(f).iter().map(|(v, _)| *v).collect();
             assert_eq!(choices, vec![0, 1, 2, 3, 7]);
             // Default must always be among the offered choices.
+            assert!(choices.contains(&default_container(f)));
+        }
+
+        for f in [ft(b"NukH"), ft(b"NukV"), ft(b"NukG"), ft(b"NukW")] {
+            let choices: Vec<i32> = container_choices(f).iter().map(|(v, _)| *v).collect();
+            assert_eq!(choices, vec![0, 1, 2, 3, 4, 5, 6, 7]);
             assert!(choices.contains(&default_container(f)));
         }
         assert!(container_choices(ft(b"Nuk8"))
