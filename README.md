@@ -42,8 +42,8 @@ NukeAV is a **free, open-source** alternative to paid Adobe FFmpeg plugins such 
 
 | Feature | Import (Decode) | Export (Encode) |
 | :--- | :--- | :--- |
-| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8** (incl. WebM alpha via `libvpx`), **H.264 / HEVC** (`.mkv`/`.webm`), **FFV1**, **Ut Video**, **MagicYUV**, **HuffYUV**, **ProRes**, **DNxHD**, MPEG-2/4, VC-1/WMV3, Theora, MJPEG, animated **WebP / APNG** (alpha) | **AV1** (NVENC, AMF, QSV, **SVT-AV1**, `libaom`), **VP9**, **VP8**, **H.264 / HEVC** (NVENC/AMF/QSV/VideoToolbox, `libx264`/`libx265` true CRF), animated **GIF** & **WebP** |
-| **Containers** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.webp`, `.apng`, `.mp4`, `.mov` *(MP4/MOV: AV1/VP9/VP8 only — Adobe's native H.264/HEVC importer is never hijacked)* | `.mp4` (faststart), `.mkv`, `.webm`, `.3gp`, `.gif`, `.webp` |
+| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8** (incl. WebM alpha via `libvpx`), **H.264 / HEVC** (`.mkv`/`.webm`), **HAP / HAP Alpha**, **Canopus HQX**, **CineForm**, **FFV1**, **Ut Video**, **MagicYUV**, **HuffYUV**, **ProRes**, **DNxHD**, **Bink**, **RealVideo**, MPEG-1/2/4, VC-1/WMV3, Theora, MJPEG, animated **WebP / APNG** (alpha) | **AV1** (NVENC, AMF, QSV, **SVT-AV1**, `libaom`), **VP9**, **VP8**, **H.264 / HEVC** (NVENC/AMF/QSV/VideoToolbox, `libx264`/`libx265` true CRF), animated **GIF** & **WebP** |
+| **Containers** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.bik`, `.vob`, `.rm`/`.rmvb`, `.webp`, `.apng`, `.mp4`, `.mov` *(MP4: AV1/VP9/VP8 by default; MOV: AV1/VP9/VP8/HAP/HQX/CineForm — Adobe's native H.264/HEVC importer is never hijacked unless `override_mp4`/`override_mov` is enabled)* | `.mp4` (faststart), `.mkv`, `.webm`, `.3gp`, `.gif`, `.webp` |
 | **Audio Codecs** | AAC, Opus, AC3 / E-AC3, DTS, TrueHD, MP3 / MP2, FLAC, Vorbis, ALAC, WMA, PCM (`swresample`, 5.1/7.1 downmixed to stereo) | **AAC**, **Opus**, **PCM** (`pcm_s16le`), **FLAC** |
 | **Audio-Only & Multi-Track** | `.opus`, `.ogg`/`.oga`, `.flac`, `.ac3`, `.eac3`, `.dts`, `.dtshd`, `.mp3`, `.mka` — multi-track files expose **every audio track** as its own stream | — |
 | **GPU Acceleration** | **D3D11VA** & **CUDA** (Windows), **VideoToolbox** (macOS), automatic software fallback for unsupported profiles (Hi10P, 4:2:2/4:4:4) | **NVENC** (NVIDIA), **AMF** (AMD), **QSV** (Intel) |
@@ -109,6 +109,12 @@ NukeAV creates a configuration file on first run at:
 | Option / Env Var | Description |
 | :--- | :--- |
 | `enable_audio_cache=auto \| true \| false` | `auto` follows Premiere's *"Save media cache files next to originals"* preference; `false` skips `.cfa`/`.pek` files; `true` enables Adobe audio conforming. |
+| `override_mp4=false \| true` | Set `true` to let NukeAV also handle H.264/HEVC/etc. in `.mp4` (useful for malformed MP4 files Adobe rejects). |
+| `override_mov=false \| true` | Set `true` to let NukeAV also handle H.264/HEVC/ProRes/etc. in `.mov`. |
+| `disabled_extensions=ext1,ext2` | Comma-separated list of extensions to ignore (e.g., `avi,wmv`) so another importer handles them. |
+| `force_software_decode=false \| true` | Default per-clip preference to force software decoding instead of GPU hardware acceleration. |
+| `audio_passthrough=false \| true` | Default per-clip preference to keep 5.1/7.1 multichannel audio instead of downmixing to stereo. |
+| `color_range=auto \| limited \| full` | Override detected color range for imported clips. |
 | `NUKEAV_DEBUG=1` | Set as an environment variable to enable verbose diagnostic logging (`NukeAV.log` next to `config.txt`, auto-truncated above 10 MB). |
 
 ---

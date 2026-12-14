@@ -138,6 +138,30 @@ pub unsafe fn handle_get_ind_format(param1: *mut c_void, param2: *mut c_void) ->
         copy_c_str("apng", &mut format_rec.PlatformExtension);
         format_rec.flags = 0;
         malNoError as prMALError
+    } else if index == 15 {
+        format_rec.filetype = i32::from_be_bytes(*b"BINK");
+        copy_c_str("Bink Video (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("bik", &mut format_rec.FormatShortName);
+        copy_c_str("bik", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 16 {
+        format_rec.filetype = i32::from_be_bytes(*b"VOB ");
+        copy_c_str("DVD Video Object (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("vob", &mut format_rec.FormatShortName);
+        copy_c_str("vob", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 17 {
+        format_rec.filetype = i32::from_be_bytes(*b"RMVB");
+        copy_c_str("RealMedia Video (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("rmvb", &mut format_rec.FormatShortName);
+        let extensions = b"rmvb\0rm\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
+        format_rec.flags = 0;
+        malNoError as prMALError
     } else {
         imBadFormatIndex as prMALError
     }

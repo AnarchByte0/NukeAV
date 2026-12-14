@@ -175,7 +175,14 @@ pub fn should_avoid_audio_conform() -> bool {
              # Set to true/false to override, or auto to follow Adobe preferences:\n\
              # - If 'Save Media Cache files next to originals' is enabled in Adobe, we disable audio cache to avoid folder clutter.\n\
              # - If disabled in Adobe, we enable audio cache for better performance since it goes to a centralized directory.\n\
-             enable_audio_cache=auto\n"
+             enable_audio_cache=auto\n\
+             # Optional per-clip / routing overrides:\n\
+             # override_mp4=false\n\
+             # override_mov=false\n\
+             # disabled_extensions=\n\
+             # force_software_decode=false\n\
+             # audio_passthrough=false\n\
+             # color_range=auto\n"
         );
     }
     
@@ -262,6 +269,67 @@ pub fn output_channels(source_channels: i32) -> usize {
     }
 }
 
+/// Container-routing overrides parsed from NukeAV/config.txt.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportRoutingConfig {
+    pub override_mp4: bool,
+    pub override_mov: bool,
+    pub disabled_extensions: Vec<String>,
+}
+
+/// Parse container-routing overrides from config.txt content.
+/// Keys: `override_mp4=true|false`, `override_mov=true|false`,
+/// `disabled_extensions=ext1,ext2,...`.
+pub fn routing_from_config_text(content: &str) -> ImportRoutingConfig {
+    let mut cfg = ImportRoutingConfig::default();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let (key, value) = (key.trim(), value.trim());
+        match key {
+            "override_mp4" => match value {
+                "true" => cfg.override_mp4 = true,
+                "false" => cfg.override_mp4 = false,
+                _ => {}
+            },
+            "override_mov" => match value {
+                "true" => cfg.override_mov = true,
+                "false" => cfg.override_mov = false,
+                _ => {}
+            },
+            "disabled_extensions" => {
+                cfg.disabled_extensions = value
+                    .split(',')
+                    .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Load container-routing overrides from NukeAV/config.txt (if present).
+pub fn import_routing_config() -> ImportRoutingConfig {
+    let appdata = if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok()
+    } else {
+        std::env::var("HOME").ok().map(|h| format!("{h}/Library/Application Support"))
+    };
+    let Some(dir) = appdata else {
+        return ImportRoutingConfig::default();
+    };
+    let path = PathBuf::from(dir).join("NukeAV").join("config.txt");
+    match std::fs::read_to_string(path) {
+        Ok(content) => routing_from_config_text(&content),
+        Err(_) => ImportRoutingConfig::default(),
+    }
+}
+
 /// Video codecs accepted in containers Adobe does not natively import
 /// (Matroska/WebM/TS/FLV/AVI/ASF/OGV family).
 fn is_open_container_codec(codec_name: &str) -> bool {
@@ -278,37 +346,75 @@ fn is_open_container_codec(codec_name: &str) -> bool {
             | "huffyuv"
             | "prores"
             | "dnxhd"
+            | "mpeg1video"
             | "mpeg2video"
             | "mpeg4"
             | "vc1"
             | "wmv3"
             | "theora"
             | "mjpeg"
+            | "hap"
+            | "hqx"
+            | "hq_hqa"
+            | "cfhd"
     )
 }
 
-/// Gate which video codecs NukeAV accepts by container extension:
-/// - `.mkv` / `.webm` / `.mka` / `.ts` / `.m2ts` / `.flv` / `.avi` / `.asf` /
-///   `.wmv` / `.ogv`: accept the full open-codec set (AV1, VP9, VP8, H.264,
-///   HEVC and the lossless/legacy codecs above).
-/// - `.mp4` / `.mov` (and anything else): accept only AV1, VP9, VP8 so
-///   Adobe's native H.264/HEVC MP4/MOV importer is never hijacked.
-///
-/// Audio-only containers (.flac/.opus/.ogg/.ac3/.dts/.mp3) carry no video
-/// stream, so this gate is not consulted for them.
-pub fn is_supported_import_codec(path: &str, codec_name: &str) -> bool {
+/// Gate which video codecs NukeAV accepts by container extension and config:
+/// - `disabled_extensions` in `config.txt` blocks any listed extension.
+/// - `.mkv` / `.webm` / `.mka` / `.ts` / `.m2ts` / `.mts` / `.flv` / `.avi` /
+///   `.asf` / `.wmv` / `.ogv`: accept the full open-codec set.
+/// - `.bik`: `binkvideo`; `.vob`: `mpeg1video`/`mpeg2video`; `.rm`/`.rmvb`: RealVideo/H.264/HEVC.
+/// - `.mov`: by default AV1/VP9/VP8 + HAP/Canopus HQX/CineForm; or all open codecs when `override_mov=true`.
+/// - `.mp4`: by default AV1/VP9/VP8 only (preserving Adobe's native H.264/HEVC importer); or all open codecs when `override_mp4=true`.
+pub fn is_supported_import_codec_with_config(
+    path: &str,
+    codec_name: &str,
+    cfg: &ImportRoutingConfig,
+) -> bool {
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
+    if let Some(ref ext_str) = ext
+        && cfg.disabled_extensions.iter().any(|d| d == ext_str)
+    {
+        return false;
+    }
     match ext.as_deref() {
         Some("webp") => codec_name == "webp",
         Some("apng") => codec_name == "apng",
+        Some("bik") => codec_name == "binkvideo",
+        Some("vob") => matches!(codec_name, "mpeg1video" | "mpeg2video"),
+        Some("rm" | "rmvb") => {
+            matches!(codec_name, "rv10" | "rv20" | "rv30" | "rv40" | "h264" | "hevc")
+        }
         Some(
-            "mkv" | "webm" | "mka" | "ts" | "m2ts" | "flv" | "avi" | "asf" | "wmv" | "ogv",
+            "mkv" | "webm" | "mka" | "ts" | "m2ts" | "mts" | "flv" | "avi" | "asf" | "wmv" | "ogv",
         ) => is_open_container_codec(codec_name),
+        Some("mp4") => {
+            if cfg.override_mp4 {
+                is_open_container_codec(codec_name)
+            } else {
+                matches!(codec_name, "av1" | "vp9" | "vp8")
+            }
+        }
+        Some("mov") => {
+            if cfg.override_mov {
+                is_open_container_codec(codec_name)
+            } else {
+                matches!(
+                    codec_name,
+                    "av1" | "vp9" | "vp8" | "hap" | "hqx" | "hq_hqa" | "cfhd"
+                )
+            }
+        }
         _ => matches!(codec_name, "av1" | "vp9" | "vp8"),
     }
+}
+
+pub fn is_supported_import_codec(path: &str, codec_name: &str) -> bool {
+    is_supported_import_codec_with_config(path, codec_name, &import_routing_config())
 }
 
 #[cfg(test)]
@@ -374,7 +480,7 @@ mod tests {
 
     #[test]
     fn supported_import_codec_open_containers() {
-        for ext in ["ts", "m2ts", "flv", "avi", "asf", "wmv", "ogv", "mka"] {
+        for ext in ["ts", "m2ts", "mts", "flv", "avi", "asf", "wmv", "ogv", "mka"] {
             let p = format!("clip.{ext}");
             assert!(is_supported_import_codec(&p, "h264"), "{p} h264");
             assert!(is_supported_import_codec(&p, "hevc"), "{p} hevc");
@@ -383,5 +489,29 @@ mod tests {
             assert!(is_supported_import_codec(&p, "theora"), "{p} theora");
             assert!(!is_supported_import_codec(&p, "unknowncodec"), "{p} unknown");
         }
+    }
+
+    #[test]
+    fn routing_config_and_niche_formats() {
+        let cfg = routing_from_config_text(
+            "# comment\noverride_mp4=true\noverride_mov=false\ndisabled_extensions=.mkv, AVI\n",
+        );
+        assert!(cfg.override_mp4);
+        assert!(!cfg.override_mov);
+        assert_eq!(cfg.disabled_extensions, vec!["mkv", "avi"]);
+
+        assert!(is_supported_import_codec_with_config("broken.mp4", "h264", &cfg));
+        assert!(!is_supported_import_codec_with_config("clip.mov", "h264", &cfg));
+        assert!(is_supported_import_codec_with_config("vj.mov", "hap", &cfg));
+        assert!(is_supported_import_codec_with_config("edius.mov", "hqx", &cfg));
+        assert!(is_supported_import_codec_with_config("cf.mov", "cfhd", &cfg));
+        assert!(!is_supported_import_codec_with_config("blocked.mkv", "h264", &cfg));
+        assert!(!is_supported_import_codec_with_config("blocked.AVI", "utvideo", &cfg));
+
+        let default_cfg = ImportRoutingConfig::default();
+        assert!(is_supported_import_codec_with_config("intro.bik", "binkvideo", &default_cfg));
+        assert!(!is_supported_import_codec_with_config("intro.bik", "h264", &default_cfg));
+        assert!(is_supported_import_codec_with_config("dvd.vob", "mpeg2video", &default_cfg));
+        assert!(is_supported_import_codec_with_config("old.rmvb", "rv40", &default_cfg));
     }
 }
