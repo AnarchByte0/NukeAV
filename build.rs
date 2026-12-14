@@ -853,6 +853,8 @@ fn main() {
         println!("cargo:rustc-link-lib=User32");
         println!("cargo:rustc-link-lib=Advapi32");
     } else if target_os == "macos" {
+        // x265 (and other C++ deps) need libc++ on macOS.
+        println!("cargo:rustc-link-lib=c++");
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
