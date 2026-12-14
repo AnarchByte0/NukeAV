@@ -48,11 +48,14 @@ No compilation or external FFmpeg install is required — grab the pre-built plu
 
 | Feature | Import (Decode) | Export (Encode) |
 | :--- | :--- | :--- |
-| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8**, **H.264 / HEVC** (`.mkv`/`.webm`) | **AV1**, **VP9**, **VP8** |
-| **Containers** | `.mkv`, `.webm`, `.mp4`, `.mov` | `.mp4`, `.mkv`, `.webm`, `.3gp` |
-| **Audio Codecs** | AAC, Opus, AC3/E-AC3, DTS, TrueHD, MP3, FLAC, Vorbis, PCM (`swresample`) | **AAC**, **Opus**, **PCM** (`pcm_s16le`) |
-| **GPU Acceleration** | D3D11VA & CUDA (Windows), Auto-fallback | **NVENC** (NVIDIA), **AMF** (AMD), **QSV** (Intel) |
-| **Color & Bit Depth** | 8-bit, 10-bit+, HDR (32-bit float / 16-bit / 8-bit BGRA) | 8-bit 4:2:0, 10-bit 4:2:0 (HDR), RGBA |
+| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8** (incl. WebM alpha via libvpx), **H.264 / HEVC** (`.mkv`/`.webm`), FFV1, Ut Video, MagicYUV, HuffYUV, ProRes, DNxHD, MPEG-2/4, VC-1/WMV3, Theora, MJPEG | **AV1** (NVENC/AMF/QSV, **SVT-AV1**, libaom), **VP9**, **VP8** |
+| **Containers** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.mp4`, `.mov` (AV1/VP9/VP8 only — Adobe's native H.264/HEVC importer is never hijacked) | `.mp4`, `.mkv`, `.webm`, `.3gp` |
+| **Audio Codecs** | AAC, Opus, AC3/E-AC3, DTS, TrueHD, MP3/MP2, FLAC, Vorbis, ALAC, WMA, PCM (`swresample`, 5.1/7.1 downmixed to stereo) | **AAC**, **Opus**, **PCM** (`pcm_s16le`), **FLAC** |
+| **Audio-Only Files** | `.opus`, `.ogg`/`.oga`, `.flac`, `.ac3`, `.eac3`, `.dts`, `.dtshd`, `.mp3`, `.mka` — multi-track files expose every audio track as its own stream (Premiere Pro / After Effects / Audition) | — |
+| **GPU Acceleration** | D3D11VA & CUDA (Windows), VideoToolbox (macOS), software fallback for unsupported profiles (Hi10P, 4:2:2/4:4:4) | **NVENC** (NVIDIA), **AMF** (AMD), **QSV** (Intel) |
+| **Color, Alpha & Bit Depth** | 8-bit, 10-bit+, HDR (32-bit float / 16-bit / 8-bit BGRA), straight alpha from WebM VP9/VP8 and lossless YUVA/Gbrp sources | 8-bit 4:2:0, 10-bit 4:2:0 (HDR), RGBA, **alpha channel** for VP9/VP8 WebM |
+
+Supported in Adobe Premiere Pro, After Effects, Media Encoder, and Audition (audio-only files).
 
 ---
 

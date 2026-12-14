@@ -159,7 +159,15 @@ pub unsafe fn select_streams(fmt_ctx: *mut AVFormatContext, stream_idx: i32) -> 
 
     let idx = stream_idx.max(0) as usize;
     let video = videos.get(idx).copied().unwrap_or(-1);
-    let audio = audios.get(idx).or_else(|| audios.first()).copied().unwrap_or(-1);
+    // Pair an unpaired video stream with the first audio track, but never
+    // invent an audio stream for indices past the end: the host enumerates
+    // streams until both are -1 (multi-track MKV/TS files must terminate,
+    // and audio-only files must not loop back to track 0).
+    let audio = audios
+        .get(idx)
+        .copied()
+        .or_else(|| if video != -1 { audios.first().copied() } else { None })
+        .unwrap_or(-1);
     (video, audio)
 }
 
@@ -415,6 +423,51 @@ mod tests {
         assert!(attached_picture_like(false, Some("png"), false, 100, 1, false));
         assert!(attached_picture_like(false, Some("mjpeg"), false, 0, 0, true));
         assert!(attached_picture_like(true, Some("vp9"), false, 100, 900, false));
+    }
+
+    #[test]
+    fn multi_track_audio_enumeration_terminates() {
+        unsafe {
+            // 1 video + 3 audio (OBS-style): stream 0 pairs V0+A0, streams
+            // 1..2 are the additional audio tracks, stream 3 ends enumeration.
+            let mut vpar = std::mem::zeroed::<AVCodecParameters>();
+            let mut v = video_stream(&mut vpar, AV_CODEC_ID_VP9, 100, 900, 30, 1);
+            let mut apars = [std::mem::zeroed::<AVCodecParameters>(),
+                             std::mem::zeroed::<AVCodecParameters>(),
+                             std::mem::zeroed::<AVCodecParameters>()];
+            let mut a0 = audio_stream(&mut apars[0]);
+            let mut a1 = audio_stream(&mut apars[1]);
+            let mut a2 = audio_stream(&mut apars[2]);
+            let mut streams = [
+                &mut v as *mut AVStream,
+                &mut a0 as *mut AVStream,
+                &mut a1 as *mut AVStream,
+                &mut a2 as *mut AVStream,
+            ];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+
+            assert_eq!(select_streams(&mut input, 0), (0, 1));
+            assert_eq!(select_streams(&mut input, 1), (-1, 2));
+            assert_eq!(select_streams(&mut input, 2), (-1, 3));
+            assert_eq!(select_streams(&mut input, 3), (-1, -1));
+        }
+    }
+
+    #[test]
+    fn audio_only_enumeration_terminates() {
+        unsafe {
+            let mut apar = std::mem::zeroed::<AVCodecParameters>();
+            let mut a = audio_stream(&mut apar);
+            let mut streams = [&mut a as *mut AVStream];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+
+            assert_eq!(select_streams(&mut input, 0), (-1, 0));
+            assert_eq!(select_streams(&mut input, 1), (-1, -1));
+        }
     }
 
     #[test]

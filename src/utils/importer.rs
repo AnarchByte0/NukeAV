@@ -219,17 +219,49 @@ pub fn output_channels(source_channels: i32) -> usize {
     }
 }
 
+/// Video codecs accepted in containers Adobe does not natively import
+/// (Matroska/WebM/TS/FLV/AVI/ASF/OGV family).
+fn is_open_container_codec(codec_name: &str) -> bool {
+    matches!(
+        codec_name,
+        "av1"
+            | "vp9"
+            | "vp8"
+            | "h264"
+            | "hevc"
+            | "ffv1"
+            | "utvideo"
+            | "magicyuv"
+            | "huffyuv"
+            | "prores"
+            | "dnxhd"
+            | "mpeg2video"
+            | "mpeg4"
+            | "vc1"
+            | "wmv3"
+            | "theora"
+            | "mjpeg"
+    )
+}
+
 /// Gate which video codecs NukeAV accepts by container extension:
-/// - `.mkv` / `.webm`: accept AV1, VP9, VP8, H.264, and HEVC
-/// - `.mp4` / `.mov` (and others): accept only AV1, VP9, VP8 so Adobe's native
-///   H.264/HEVC MP4/MOV importer is never hijacked.
+/// - `.mkv` / `.webm` / `.mka` / `.ts` / `.m2ts` / `.flv` / `.avi` / `.asf` /
+///   `.wmv` / `.ogv`: accept the full open-codec set (AV1, VP9, VP8, H.264,
+///   HEVC and the lossless/legacy codecs above).
+/// - `.mp4` / `.mov` (and anything else): accept only AV1, VP9, VP8 so
+///   Adobe's native H.264/HEVC MP4/MOV importer is never hijacked.
+///
+/// Audio-only containers (.flac/.opus/.ogg/.ac3/.dts/.mp3) carry no video
+/// stream, so this gate is not consulted for them.
 pub fn is_supported_import_codec(path: &str, codec_name: &str) -> bool {
     let ext = std::path::Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .map(|s| s.to_ascii_lowercase());
     match ext.as_deref() {
-        Some("mkv" | "webm") => matches!(codec_name, "av1" | "vp9" | "vp8" | "h264" | "hevc"),
+        Some(
+            "mkv" | "webm" | "mka" | "ts" | "m2ts" | "flv" | "avi" | "asf" | "wmv" | "ogv",
+        ) => is_open_container_codec(codec_name),
         _ => matches!(codec_name, "av1" | "vp9" | "vp8"),
     }
 }
@@ -254,12 +286,32 @@ mod tests {
         assert!(is_supported_import_codec("clip.webm", "vp9"));
         assert!(is_supported_import_codec("clip.webm", "av1"));
         assert!(is_supported_import_codec("clip.webm", "vp8"));
-        assert!(!is_supported_import_codec("clip.mkv", "mpeg2video"));
+        assert!(is_supported_import_codec("clip.mkv", "mpeg2video"));
+        assert!(is_supported_import_codec("clip.mkv", "ffv1"));
+        assert!(is_supported_import_codec("clip.mkv", "prores"));
+        assert!(!is_supported_import_codec("clip.mkv", "vp6"));
 
         assert!(is_supported_import_codec("clip.mp4", "av1"));
         assert!(is_supported_import_codec("clip.mov", "vp9"));
         assert!(is_supported_import_codec("clip.mp4", "vp8"));
         assert!(!is_supported_import_codec("clip.mp4", "h264"));
         assert!(!is_supported_import_codec("clip.mov", "hevc"));
+        // Adobe-native protection also covers the expanded codec set.
+        assert!(!is_supported_import_codec("clip.mp4", "ffv1"));
+        assert!(!is_supported_import_codec("clip.mov", "mpeg2video"));
+        assert!(!is_supported_import_codec("clip.mp4", "prores"));
+    }
+
+    #[test]
+    fn supported_import_codec_open_containers() {
+        for ext in ["ts", "m2ts", "flv", "avi", "asf", "wmv", "ogv", "mka"] {
+            let p = format!("clip.{ext}");
+            assert!(is_supported_import_codec(&p, "h264"), "{p} h264");
+            assert!(is_supported_import_codec(&p, "hevc"), "{p} hevc");
+            assert!(is_supported_import_codec(&p, "mpeg2video"), "{p} mpeg2video");
+            assert!(is_supported_import_codec(&p, "ffv1"), "{p} ffv1");
+            assert!(is_supported_import_codec(&p, "theora"), "{p} theora");
+            assert!(!is_supported_import_codec(&p, "unknowncodec"), "{p} unknown");
+        }
     }
 }

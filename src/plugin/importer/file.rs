@@ -98,6 +98,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     let mut codec_ctx: *mut AVCodecContext = ptr::null_mut();
     let mut hw_device_ctx: *mut AVBufferRef = ptr::null_mut();
     let mut bit_depth: u8 = 8;
+    let mut hw_unsupported_profile = false;
 
     // Audio-only files (e.g. Opus with cover art) are valid: skip the video
     // decoder and worker in that case.
@@ -124,10 +125,22 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         return PrImporterReturnValue_imBadFile as prMALError;
     }
 
+    // Alpha: WebM VP9/VP8 alpha (Matroska BlockAdditional, alpha_mode=1)
+    // is dropped by the native decoders; libvpx decoders preserve it.
+    let alpha_mode = crate::importer::info::stream_metadata_value(video_stream, "alpha_mode");
+    let has_alpha = crate::importer::info::pix_fmt_has_alpha((*video_codec_par).format)
+        || crate::importer::info::alpha_mode_is_one(alpha_mode.as_deref());
+
     // With GPU acceleration on Windows, prefer the native AV1 decoder: it
     // honors D3D11VA/CUDA hw_device_ctx, while libdav1d silently ignores
     // it and decodes on CPU. Fall back to the generic decoder if unavailable.
-    let codec = if codec_name == "av1" && crate::utils::importer::is_gpu_acceleration_enabled() {
+    let codec = if has_alpha && codec_name == "vp9" {
+        let libvpx = avcodec_find_decoder_by_name(c"libvpx-vp9".as_ptr());
+        if !libvpx.is_null() { libvpx } else { avcodec_find_decoder(codec_id) }
+    } else if has_alpha && codec_name == "vp8" {
+        let libvpx = avcodec_find_decoder_by_name(c"libvpx".as_ptr());
+        if !libvpx.is_null() { libvpx } else { avcodec_find_decoder(codec_id) }
+    } else if codec_name == "av1" && crate::utils::importer::is_gpu_acceleration_enabled() {
         let native = avcodec_find_decoder_by_name(c"av1".as_ptr());
         if !native.is_null() { native } else { avcodec_find_decoder(codec_id) }
     } else {
@@ -152,12 +165,18 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     }
 
     // Source bit depth gates HDR pixel-format preference in the importer.
+    // HW decoders reject some profiles (H.264 Hi10P, 4:2:2/4:4:4 chroma);
+    // route those to software decode instead of black/corrupt frames.
     {
         let desc = av_pix_fmt_desc_get((*codec_ctx).pix_fmt);
         if !desc.is_null() && (*desc).comp[0].depth > 0 {
             bit_depth = (*desc).comp[0].depth.clamp(0, u8::MAX as i32) as u8;
+            hw_unsupported_profile = (codec_name == "h264" && bit_depth > 8)
+                || (*desc).log2_chroma_w != 1
+                || (*desc).log2_chroma_h != 1;
         } else if (*video_codec_par).bits_per_raw_sample > 0 {
             bit_depth = (*video_codec_par).bits_per_raw_sample.clamp(0, u8::MAX as i32) as u8;
+            hw_unsupported_profile = codec_name == "h264" && bit_depth > 8;
         }
     }
 
@@ -167,7 +186,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
 
     let mut chosen_hw_name = "disabled (software fallback)";
 
-    if crate::utils::importer::is_gpu_acceleration_enabled() {
+    if crate::utils::importer::is_gpu_acceleration_enabled() && !has_alpha && !hw_unsupported_profile {
         #[cfg(target_os = "macos")]
         {
             let err = av_hwdevice_ctx_create(
@@ -223,12 +242,32 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         // `(*codec_ctx).hw_device_ctx` holds its own ref-counted copy from
         // `av_buffer_ref(hw_device_ctx)`, so `avcodec_free_context(&mut codec_ctx)`
         // must unref it while `av_buffer_unref(&mut hw_device_ctx)` releases our local reference.
-        if !hw_device_ctx.is_null() {
+        let hw_was_set = !hw_device_ctx.is_null();
+        if hw_was_set {
             av_buffer_unref(&mut hw_device_ctx);
         }
         avcodec_free_context(&mut codec_ctx);
-        avformat_close_input(&mut fmt_ctx);
-        return malUnknownError as prMALError;
+        // HW open can still reject profiles the pre-check missed (e.g.
+        // 10-bit H.264): retry once in software before giving up.
+        let mut retry_ok = false;
+        if hw_was_set {
+            crate::log_debug!("Importer: HW decoder open failed for {}; retrying in software", codec_name);
+            codec_ctx = avcodec_alloc_context3(codec);
+            if !codec_ctx.is_null()
+                && avcodec_parameters_to_context(codec_ctx, video_codec_par) >= 0
+            {
+                (*codec_ctx).thread_count = 0;
+                (*codec_ctx).thread_type = crate::ffmpeg_ffi::FF_THREAD_SLICE as i32;
+                retry_ok = avcodec_open2(codec_ctx, codec, ptr::null_mut()) >= 0;
+            }
+        }
+        if !retry_ok {
+            if !codec_ctx.is_null() {
+                avcodec_free_context(&mut codec_ctx);
+            }
+            avformat_close_input(&mut fmt_ctx);
+            return malUnknownError as prMALError;
+        }
     }
     } // if video_stream_idx != -1
 

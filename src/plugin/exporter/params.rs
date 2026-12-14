@@ -147,6 +147,10 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown_item(colorspace_id, 2, "Rec.2020 HLG (HDR 10-bit)");
                             builder.add_dropdown_item(colorspace_id, 3, "RGBA (8-bit with Alpha)");
 
+                            // Alpha channel (VP9/VP8 WebM only; visibility
+                            // toggled in update_param_visibility)
+                            builder.add_bool_param(ADBEBasicVideoGroup, b"NukeIncludeAlpha\0", "Include Alpha Channel", false);
+
                             // Custom FFmpeg flags (hidden)
                             builder.add_string_param(ADBEBasicVideoGroup, b"NukeCustomFFmpegFlags\0", "Custom FFmpeg Flags", "");
 
@@ -182,6 +186,7 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown_item(audio_codec_id, 0, "Advanced Audio Coding (AAC)");
                             builder.add_dropdown_item(audio_codec_id, 1, "Opus");
                             builder.add_dropdown_item(audio_codec_id, 2, "Uncompressed (PCM)");
+                            builder.add_dropdown_item(audio_codec_id, 3, "Free Lossless Audio (FLAC)");
                             
                             // 3. OBS-like Encoder Settings Group
                             let encoder_settings_group = b"NukeBitrateGroup\0";
@@ -378,6 +383,7 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
                         set_name(ADBEVideoFieldType, "Field Order");
                         set_name(b"ADBEVideoContainer\0", "File Extension");
                         set_name(b"NukeVideoColorSpace\0", "Color Space & Bit Depth");
+                        set_name(b"NukeIncludeAlpha\0", "Include Alpha Channel");
                         set_name(b"NukeCustomFFmpegFlags\0", "Custom FFmpeg Flags");
                         
                         set_name(ADBEAudioTabGroup, "Audio");
@@ -394,7 +400,7 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
                         set_name(b"ADBEExporterMultiplexerGroup\0", "Basic Settings");
                         set_name(b"ADBEExporterMultiplexerDropdown\0", "Multiplexer");
 
-                        update_param_visibility(rec.exporterPluginID, param_suite);
+                        update_param_visibility(rec.exporterPluginID, rec.fileType, param_suite);
 
                         set_name(b"NukePreset\0", "Preset");
                         set_name(b"NukeTuning\0", "Tuning");
@@ -443,7 +449,7 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
     malNoError as prMALError
 }
 
-unsafe fn update_param_visibility(ex_id: csSDK_uint32, param_suite: &PrSDKExportParamSuite) {
+unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_suite: &PrSDKExportParamSuite) {
     use std::os::raw::c_char;
     let mut rc_val: exParamValues = core::mem::zeroed();
     if let Some(get_param_value) = param_suite.GetParamValue {
@@ -472,6 +478,18 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, param_suite: &PrSDKExport
     set_hidden(ADBEVideoMaxBitrate, rate_control == 0 || rate_control == 1);
     set_hidden(b"NukeVideoTargetQuality\0", rate_control != 3);
     set_hidden(b"NukeVideoConstantQP\0", rate_control != 1);
+
+    // Alpha checkbox: only VP9/VP8 with WebM container carries alpha here.
+    let container = crate::exporter::query::get_int_param(
+        param_suite,
+        ex_id,
+        0,
+        b"ADBEVideoContainer\0",
+        default_container(file_type),
+    );
+    let is_vp8_or_vp9 = file_type == u32::from_be_bytes(*b"Nuk8")
+        || file_type == u32::from_be_bytes(*b"Nuk9");
+    set_hidden(b"NukeIncludeAlpha\0", !(is_vp8_or_vp9 && container == 7));
 }
 
 unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_suite: &PrSDKExportParamSuite) {
@@ -734,6 +752,7 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
         (0, "Advanced Audio Coding (AAC)"),
         (1, "Opus"),
         (2, "Uncompressed (PCM)"),
+        (3, "Free Lossless Audio (FLAC)"),
     ]);
 
     // Rate Control
@@ -854,7 +873,7 @@ pub unsafe fn handle_validate_param_changed(_std_parms: *mut exportStdParms, par
                         
                         if err == 0 && !param_suite_ptr.is_null() {
                             let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
-                            update_param_visibility(rec.exporterPluginID, param_suite);
+                            update_param_visibility(rec.exporterPluginID, rec.fileType, param_suite);
                             if let Some(release_suite) = basic_suite.ReleaseSuite {
                                 release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                             }

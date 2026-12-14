@@ -13,6 +13,8 @@ pub struct CachedMetadata {
     pub height: i32,
     pub bit_depth: u8,
     pub has_video: bool,
+    pub has_alpha: bool,
+    pub stream_name: String,
     pub has_audio: bool,
     pub audio_channels: i32,
     pub audio_sample_rate: f32,
@@ -27,6 +29,58 @@ pub struct CachedMetadata {
 /// (path, mtime_ms, file size, stream index)
 type MetadataKey = (String, u64, u64, i32);
 static METADATA_CACHE: OnceLock<Mutex<HashMap<MetadataKey, CachedMetadata>>> = OnceLock::new();
+
+/// Pixel formats carrying a real alpha plane.
+pub(crate) fn pix_fmt_has_alpha(fmt: AVPixelFormat) -> bool {
+    matches!(
+        fmt,
+        AV_PIX_FMT_YUVA420P
+            | AV_PIX_FMT_YUVA420P9LE
+            | AV_PIX_FMT_YUVA420P10LE
+            | AV_PIX_FMT_YUVA420P16LE
+            | AV_PIX_FMT_YUVA422P
+            | AV_PIX_FMT_YUVA422P10LE
+            | AV_PIX_FMT_YUVA422P16LE
+            | AV_PIX_FMT_YUVA444P
+            | AV_PIX_FMT_YUVA444P10LE
+            | AV_PIX_FMT_GBRAP
+            | AV_PIX_FMT_GBRAP12LE
+            | AV_PIX_FMT_GBRAP14LE
+            | AV_PIX_FMT_GBRAP16LE
+            | AV_PIX_FMT_RGBA
+            | AV_PIX_FMT_BGRA
+            | AV_PIX_FMT_ARGB
+            | AV_PIX_FMT_ABGR
+            | AV_PIX_FMT_RGBA64LE
+            | AV_PIX_FMT_BGRA64LE
+    )
+}
+
+/// Matroska/WebM signals VP9/VP8 alpha via stream metadata `alpha_mode=1`
+/// (alpha lives in BlockAdditional; the native decoders drop it).
+pub(crate) fn alpha_mode_is_one(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+pub(crate) fn fallback_stream_name(is_audio: bool, index_in_type: usize) -> String {
+    if is_audio {
+        format!("Audio Track {}", index_in_type + 1)
+    } else {
+        "Video".to_string()
+    }
+}
+
+pub(crate) unsafe fn stream_metadata_value(stream: *mut AVStream, key: &str) -> Option<String> {
+    if stream.is_null() || (*stream).metadata.is_null() {
+        return None;
+    }
+    let Ok(key_c) = CString::new(key) else { return None };
+    let entry = av_dict_get((*stream).metadata, key_c.as_ptr(), ptr::null(), 0);
+    if entry.is_null() || (*entry).value.is_null() {
+        return None;
+    }
+    Some(std::ffi::CStr::from_ptr((*entry).value).to_string_lossy().into_owned())
+}
 
 pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut c_void, param2: *mut c_void) -> prMALError {
     let file_access = param1 as *mut imFileAccessRec8;
@@ -72,6 +126,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
                 file_info.vidDurationInFrames = cached.vid_duration_frames;
                 file_info.vidInfo.supportsAsyncIO = 1;
                 file_info.vidInfo.supportsGetSourceVideo = 1;
+                file_info.vidInfo.alphaType =
+                    if cached.has_alpha { alphaStraight as _ } else { alphaNone as _ };
             } else {
                 file_info.vidInfo.supportsAsyncIO = 0;
                 file_info.vidInfo.supportsGetSourceVideo = 0;
@@ -86,6 +142,10 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
                 file_info.audDuration = 0;
             }
             file_info.accessModes = kRandomAccessImport;
+            file_info.streamsAsComp = 0;
+            if !cached.stream_name.is_empty() {
+                crate::str_to_utf16(&cached.stream_name, core::ptr::addr_of_mut!(file_info.streamName) as *mut _, 256);
+            }
             return malNoError as prMALError;
         }
 
@@ -116,6 +176,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     }
 
     let mut bit_depth = 8;
+    let mut has_alpha = false;
     let mut duration_sec = 0.0;
 
     file_info.hasVideo = 0;
@@ -162,6 +223,11 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     if !desc.is_null() {
         bit_depth = (*desc).comp[0].depth;
     }
+    // Alpha: explicit alpha pixel format, or Matroska/WebM alpha_mode=1
+    // (VP9/VP8 alpha in BlockAdditional, dropped by the native decoders).
+    has_alpha = pix_fmt_has_alpha(pix_fmt)
+        || alpha_mode_is_one(stream_metadata_value(video_stream, "alpha_mode").as_deref());
+    file_info.vidInfo.alphaType = if has_alpha { alphaStraight as _ } else { alphaNone as _ };
 
     file_info.hasVideo = 1;
     file_info.vidInfo.imageWidth = (*video_codec_par).width as i32;
@@ -251,11 +317,28 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         file_info.vidInfo.supportsGetSourceVideo = 1;
     }
 
+    // Multi-stream naming: additional streams (and audio-only stream 0)
+    // are imported as separate clips with a track label.
+    file_info.streamsAsComp = 0;
+    let mut stream_name = String::new();
+    if (stream_idx > 0 || video_stream_idx == -1) && audio_stream_idx != -1 {
+        let astream = *(*fmt_ctx).streams.add(audio_stream_idx as usize);
+        stream_name = stream_metadata_value(astream, "title")
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| stream_metadata_value(astream, "language").filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| fallback_stream_name(true, stream_idx as usize));
+    }
+    if !stream_name.is_empty() {
+        crate::str_to_utf16(&stream_name, core::ptr::addr_of_mut!(file_info.streamName) as *mut _, 256);
+    }
+
     let metadata = CachedMetadata {
         width: file_info.vidInfo.imageWidth,
         height: file_info.vidInfo.imageHeight,
         bit_depth: bit_depth as u8,
         has_video: file_info.hasVideo != 0,
+        has_alpha,
+        stream_name,
         has_audio: file_info.hasAudio != 0,
         audio_channels: file_info.audInfo.numChannels,
         audio_sample_rate: file_info.audInfo.sampleRate,
@@ -285,4 +368,36 @@ pub unsafe fn handle_get_info9(std_parms: *mut crate::imStdParms, param1: *mut c
     }
     let file_info8 = std::ptr::addr_of_mut!((*file_info9).info);
     handle_get_info8(std_parms, param1, file_info8 as *mut c_void)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpha_pixel_formats_detected() {
+        assert!(pix_fmt_has_alpha(AV_PIX_FMT_YUVA420P));
+        assert!(pix_fmt_has_alpha(AV_PIX_FMT_YUVA420P10LE));
+        assert!(pix_fmt_has_alpha(AV_PIX_FMT_GBRAP));
+        assert!(pix_fmt_has_alpha(AV_PIX_FMT_BGRA));
+        assert!(!pix_fmt_has_alpha(AV_PIX_FMT_YUV420P));
+        assert!(!pix_fmt_has_alpha(AV_PIX_FMT_YUV420P10LE));
+        assert!(!pix_fmt_has_alpha(AV_PIX_FMT_NV12));
+        assert!(!pix_fmt_has_alpha(AV_PIX_FMT_NONE));
+    }
+
+    #[test]
+    fn alpha_mode_metadata_detection() {
+        assert!(alpha_mode_is_one(Some("1")));
+        assert!(!alpha_mode_is_one(Some("0")));
+        assert!(!alpha_mode_is_one(Some("true")));
+        assert!(!alpha_mode_is_one(None));
+    }
+
+    #[test]
+    fn fallback_stream_names() {
+        assert_eq!(fallback_stream_name(true, 0), "Audio Track 1");
+        assert_eq!(fallback_stream_name(true, 2), "Audio Track 3");
+        assert_eq!(fallback_stream_name(false, 0), "Video");
+    }
 }

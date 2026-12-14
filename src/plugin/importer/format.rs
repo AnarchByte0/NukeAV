@@ -16,7 +16,11 @@ pub unsafe fn handle_get_ind_format(param1: *mut c_void, param2: *mut c_void) ->
         format_rec.filetype = i32::from_be_bytes(*b"MKV ");
         copy_c_str("Matroska Video (Nuke)", &mut format_rec.FormatName);
         copy_c_str("mkv", &mut format_rec.FormatShortName);
-        copy_c_str("mkv", &mut format_rec.PlatformExtension);
+        // Multiple extensions are null-separated (PrSDKImport.h).
+        let extensions = b"mkv\0mka\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
         format_rec.flags = 0;
         malNoError as prMALError
     } else if index == 1 {
@@ -47,6 +51,74 @@ pub unsafe fn handle_get_ind_format(param1: *mut c_void, param2: *mut c_void) ->
         copy_c_str("opus", &mut format_rec.FormatShortName);
         // Multiple extensions are null-separated (PrSDKImport.h).
         let extensions = b"opus\0ogg\0oga\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 5 {
+        format_rec.filetype = i32::from_be_bytes(*b"TS  ");
+        copy_c_str("MPEG Transport Stream (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("ts", &mut format_rec.FormatShortName);
+        let extensions = b"ts\0m2ts\0mts\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 6 {
+        format_rec.filetype = i32::from_be_bytes(*b"FLV ");
+        copy_c_str("Flash Video (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("flv", &mut format_rec.FormatShortName);
+        copy_c_str("flv", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 7 {
+        format_rec.filetype = i32::from_be_bytes(*b"AVI ");
+        copy_c_str("Video for Windows (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("avi", &mut format_rec.FormatShortName);
+        copy_c_str("avi", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 8 {
+        format_rec.filetype = i32::from_be_bytes(*b"OGV ");
+        copy_c_str("Ogg Media (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("ogv", &mut format_rec.FormatShortName);
+        copy_c_str("ogv", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 9 {
+        format_rec.filetype = i32::from_be_bytes(*b"WMV ");
+        copy_c_str("Windows Media Video (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("wmv", &mut format_rec.FormatShortName);
+        let extensions = b"wmv\0asf\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 10 {
+        format_rec.filetype = i32::from_be_bytes(*b"fLaC");
+        copy_c_str("Free Lossless Audio (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("flac", &mut format_rec.FormatShortName);
+        copy_c_str("flac", &mut format_rec.PlatformExtension);
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 11 {
+        format_rec.filetype = i32::from_be_bytes(*b"AC3 ");
+        copy_c_str("Dolby Audio (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("ac3", &mut format_rec.FormatShortName);
+        let extensions = b"ac3\0eac3\0";
+        for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
+            *dst = *src as _;
+        }
+        format_rec.flags = 0;
+        malNoError as prMALError
+    } else if index == 12 {
+        format_rec.filetype = i32::from_be_bytes(*b"DTS ");
+        copy_c_str("DTS Audio (Nuke)", &mut format_rec.FormatName);
+        copy_c_str("dts", &mut format_rec.FormatShortName);
+        let extensions = b"dts\0dtshd\0";
         for (dst, src) in format_rec.PlatformExtension.iter_mut().zip(extensions.iter()) {
             *dst = *src as _;
         }

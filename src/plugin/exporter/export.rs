@@ -21,6 +21,21 @@ fn channel_count_from_type(channel_type: i32) -> i32 {
     }
 }
 
+/// Map the audio codec dropdown choice (0=AAC, 1=Opus, 2=PCM, 3=FLAC) and
+/// container to an FFmpeg encoder name. WebM only accepts Opus-family audio.
+fn audio_codec_name_for(choice: i32, container: i32) -> &'static str {
+    if container == 7 {
+        "opus"
+    } else {
+        match choice {
+            1 => "opus",
+            2 => "pcm_s16le",
+            3 => "flac",
+            _ => "aac",
+        }
+    }
+}
+
 fn gcd(mut a: i64, mut b: i64) -> i64 {
     while b != 0 {
         let t = b;
@@ -181,6 +196,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut level = 0;
                             let mut tier = 0;
                             let mut colorspace = 0;
+                            let mut include_alpha = false;
                             let mut film_grain = 0.0;
                             let mut custom_flags = String::new();
                             
@@ -239,6 +255,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 container_choice = get_int_param(param_suite, pid, 0, b"ADBEVideoContainer\0", container_choice);
                                 multiplexer_choice = get_int_param(param_suite, pid, 0, b"ADBEExporterMultiplexerDropdown\0", multiplexer_choice);
                                 colorspace = get_int_param(param_suite, pid, 0, b"NukeVideoColorSpace\0", colorspace);
+                                include_alpha = get_int_param(param_suite, pid, 0, b"NukeIncludeAlpha\0", if include_alpha { 1 } else { 0 }) != 0;
 
                                 let mut flags_val: exParamValues = core::mem::zeroed();
                                 if let Some(get_param_value) = param_suite.GetParamValue
@@ -278,8 +295,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                              // `avcodec_find_encoder_by_name` only checks compiled-in codecs,
                              // so `Auto` must actually probe initialization in priority order.
                              let vcodec_candidates: &[&str] = match (codec_choice, encoder_choice) {
-                                 (0, 0) => &["av1_nvenc", "av1_amf", "av1_qsv", "libaom-av1"],
-                                 (0, 1) => &["libaom-av1"], // CPU
+                                 (0, 0) => &["av1_nvenc", "av1_amf", "av1_qsv", "libsvtav1", "libaom-av1"],
+                                 (0, 1) => &["libsvtav1", "libaom-av1"], // CPU (SVT fast, libaom fallback)
                                  (0, 2) => &["av1_nvenc"],  // Nvidia
                                  (0, 3) => &["av1_amf"],    // AMD
                                  (0, 4) => &["av1_qsv"],    // Intel
@@ -306,18 +323,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             };
 
                             // WebM only accepts Vorbis/Opus audio.
-                            let audio_codec = if container_choice == 7 {
-                                if audio_codec_choice != 1 {
-                                    log_debug("WebM container requires Opus audio; overriding selected codec");
-                                }
-                                "opus"
-                            } else {
-                                match audio_codec_choice {
-                                    1 => "opus",
-                                    2 => "pcm_s16le",
-                                    _ => "aac",
-                                }
-                            };
+                            if container_choice == 7 && audio_codec_choice != 1 {
+                                log_debug("WebM container requires Opus audio; overriding selected codec");
+                            }
+                            let audio_codec = audio_codec_name_for(audio_codec_choice, container_choice);
 
                             // crate::log_debug! is active in release builds
                             // (the local log_debug above is debug-only), so
@@ -472,6 +481,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         &custom_flags,
                                                         encoder_pass,
                                                         current_stats_in,
+                                                        include_alpha,
                                                     ) {
                                                         Ok(enc) => {
                                                             selected_vcodec = Some(candidate);
@@ -528,6 +538,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     &custom_flags,
                                                     pass_num,
                                                     current_stats_in,
+                                                    include_alpha,
                                                 );
                                             }
 
@@ -887,5 +898,21 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
         err
     } else {
         malNoError as prMALError
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audio_codec_name_for;
+
+    #[test]
+    fn audio_codec_name_mapping() {
+        assert_eq!(audio_codec_name_for(0, 1), "aac");
+        assert_eq!(audio_codec_name_for(1, 1), "opus");
+        assert_eq!(audio_codec_name_for(2, 0), "pcm_s16le");
+        assert_eq!(audio_codec_name_for(3, 0), "flac");
+        // WebM always Opus regardless of choice.
+        assert_eq!(audio_codec_name_for(3, 7), "opus");
+        assert_eq!(audio_codec_name_for(0, 7), "opus");
     }
 }

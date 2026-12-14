@@ -152,6 +152,19 @@ unsafe fn check_codec_supported_in_output(
     Ok(())
 }
 
+/// Map the UI preset (0=fastest .. 6=slowest) to an SVT-AV1 preset (13..1).
+fn svt_preset_str(ui_preset: i32) -> &'static str {
+    match ui_preset {
+        0 => "13",
+        1 => "11",
+        2 => "10",
+        3 => "8",
+        4 => "6",
+        5 => "4",
+        _ => "1",
+    }
+}
+
 impl FFmpegEncoder {
     pub unsafe fn new(
         output_path: &str,
@@ -190,6 +203,7 @@ impl FFmpegEncoder {
         custom_flags: &str,
         pass: i32,
         stats_in: Option<&[u8]>,
+        include_alpha: bool,
     ) -> Result<Self, String> {
         let c_output_path = CString::new(output_path).map_err(|_| "Invalid path")?;
         let c_vcodec_name = CString::new(vcodec_name).map_err(|_| "Invalid codec name")?;
@@ -280,10 +294,18 @@ impl FFmpegEncoder {
             (*codec_ctx).sample_aspect_ratio = AVRational { num: par_num, den: par_den };
         }
         
+        // Include-alpha is only wired for VP9/VP8 into WebM (Matroska
+        // BlockAdditional alpha); other combinations stay opaque.
+        let want_alpha = include_alpha
+            && container_choice == 7
+            && (vcodec_name.contains("vp9") || vcodec_name == "libvpx");
+
         // Pick the best pixel format supported by this specific encoder.
         // Hardware encoders (av1_amf, av1_nvenc, av1_qsv) require p010le for 10-bit
         // and prefer nv12 for 8-bit, whereas software encoders use yuv420p10le / yuv420p.
-        let preferred_fmts: &[AVPixelFormat] = if colorspace == 1 || colorspace == 2 {
+        let preferred_fmts: &[AVPixelFormat] = if want_alpha {
+            &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P]
+        } else if colorspace == 1 || colorspace == 2 {
             if vcodec_name.contains("nvenc") || vcodec_name.contains("amf") || vcodec_name.contains("qsv") {
                 &[AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
             } else {
@@ -574,6 +596,17 @@ impl FFmpegEncoder {
             }
             if vcodec_name.contains("libaom") && (width as i64) * (height as i64) >= 1280 * 720 {
                 av_opt_set((*codec_ctx).priv_data, CString::new("tiles").unwrap().as_ptr(), CString::new("2x2").unwrap().as_ptr(), 0);
+            }
+
+            // SVT-AV1: preset 0-13 (UI 0=fastest..6=slowest); CRF is set via
+            // the private "crf" option above (FFmpeg 9.1 has no ctx field).
+            if vcodec_name.contains("svtav1") {
+                av_opt_set((*codec_ctx).priv_data, CString::new("preset").unwrap().as_ptr(), CString::new(svt_preset_str(preset)).unwrap().as_ptr(), 0);
+            }
+
+            // libvpx alpha needs alt-ref frames disabled or alpha is dropped.
+            if want_alpha && vcodec_name.contains("libvpx") {
+                av_opt_set((*codec_ctx).priv_data, CString::new("auto-alt-ref").unwrap().as_ptr(), CString::new("0").unwrap().as_ptr(), 0);
             }
         }
 
@@ -1542,5 +1575,19 @@ impl Drop for FFmpegEncoder {
                 av_packet_free(&mut self.pkt);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn svt_preset_mapping_covers_range_monotonically() {
+        let mapped: Vec<i32> = (0..=6).map(|p| svt_preset_str(p).parse().unwrap()).collect();
+        assert_eq!(mapped, vec![13, 11, 10, 8, 6, 4, 1]);
+        assert!(mapped.iter().all(|v| (0..=13).contains(v)));
+        assert_eq!(svt_preset_str(99), "1");
+        assert_eq!(svt_preset_str(-1), "1");
     }
 }
