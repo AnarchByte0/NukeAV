@@ -13,7 +13,7 @@
 [![Ko-Fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/anarchbyte)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/anarchbyte)
 
-[Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [Building from Source](#building-from-source) • [Contributors](#contributors)
+[Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [Building from Source](#building-from-source) • [Contributors](https://github.com/AnarchByte0/NukeAV/graphs/contributors)
 
 </div>
 
@@ -151,14 +151,6 @@ cargo run --release --bin package
 * **`src/utils/`** — `UIBuilder`, UTF-16 helpers, RAM detection, container/codec routing, and Adobe preference readers.
 
 </details>
-
----
-
-## Contributors
-
-* **[@AnarchByte0](https://github.com/AnarchByte0)** — Creator & Maintainer
-* **[@Loony-dev](https://github.com/Loony-dev)** — H.264/HEVC MKV/WebM import, AC3/DTS/FLAC/MP3 audio codec support, multichannel downmixing, and After Effects 2027 timeline/duration fixes
-* **[@weszzzz](https://github.com/weszzzz)** — Early contributor
 
 ---
 
