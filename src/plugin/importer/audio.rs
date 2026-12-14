@@ -39,7 +39,8 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         requested_position
     };
 
-    let num_channels = (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize;
+    let in_channels = (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize;
+    let num_channels = crate::utils::importer::output_channels(in_channels as i32);
     if num_channels == 0 || audio.buffer.is_empty() || buffer.is_null() {
         return malUnknownError as prMALError;
     }
@@ -155,7 +156,14 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
                     if !ffmpeg.swr_ctx.is_null() {
                         let mut out_ptrs: Vec<*mut u8> = resampled_channels.iter_mut().map(|ch| ch.as_mut_ptr() as *mut u8).collect();
-                        let mut in_ptrs: Vec<*const u8> = (0..num_channels).map(&frame_plane).collect();
+                        // Input planes come from the source layout (e.g. 6 for 5.1),
+                        // which differs from num_channels when downmixing.
+                        let in_planes = if av_sample_fmt_is_planar((*frame).format) != 0 {
+                            in_channels
+                        } else {
+                            1
+                        };
+                        let mut in_ptrs: Vec<*const u8> = (0..in_planes).map(&frame_plane).collect();
 
                         let converted = swr_convert(
                             ffmpeg.swr_ctx,
@@ -259,7 +267,7 @@ pub unsafe fn handle_get_peak_audio(file_ref: *mut c_void, param: *mut c_void) -
     let codec_channels = {
         let ffmpeg = shared.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
         if !ffmpeg.audio_codec_ctx.is_null() {
-            (*ffmpeg.audio_codec_ctx).ch_layout.nb_channels as usize
+            crate::utils::importer::output_channels((*ffmpeg.audio_codec_ctx).ch_layout.nb_channels)
         } else {
             2
         }

@@ -151,8 +151,8 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     // Match by decoder name instead of numeric codec IDs: FFmpeg has renumbered
     // AVCodecID values across major versions (e.g. AV1 225 -> 222 in FFmpeg 8),
     // so compiled-in constants can reject files the runtime FFmpeg accepts.
-    if !matches!(codec_name.as_str(), "av1" | "vp9" | "vp8") {
-        crate::log_debug!("Importer info8 rejected file: codec not AV1/VP9/VP8");
+    if !crate::utils::importer::is_supported_import_codec(&path_str, codec_name.as_str()) {
+        crate::log_debug!("Importer info8 rejected file: unsupported codec {} for {}", codec_name, path_str);
         avformat_close_input(&mut fmt_ctx);
         return PrImporterReturnValue_imBadFile as prMALError;
     }
@@ -201,12 +201,13 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     };
 
     if duration_sec > 0.0 {
-        let frames = duration_sec * fps;
-        // vidDuration is 32-bit and expressed in the video timebase;
-        // vidDurationInFrames is the 64-bit frame count and takes precedence
-        // when non-zero. Keep both so long clips don't wrap.
-        file_info.vidDuration = frames.min(i32::MAX as f64) as i32;
-        file_info.vidDurationInFrames = frames.max(0.0) as i64;
+        let frames = (duration_sec * fps).round().max(0.0) as i64;
+        let sample_size = (file_info.vidSampleSize as i64).max(1);
+        // vidDuration is 32-bit and expressed in the vidScale/vidSampleSize
+        // timebase, not in raw frames (AE divides by sample_size). Keep
+        // vidDurationInFrames as the 64-bit frame count as well.
+        file_info.vidDuration = frames.saturating_mul(sample_size).min(i32::MAX as i64) as i32;
+        file_info.vidDurationInFrames = frames;
     } else {
         file_info.vidDuration = 0;
         file_info.vidDurationInFrames = 0;
@@ -218,7 +219,7 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
         let audio_codec_par = (*audio_stream).codecpar;
         
         file_info.hasAudio = 1;
-        file_info.audInfo.numChannels = (*audio_codec_par).ch_layout.nb_channels;
+        file_info.audInfo.numChannels = crate::utils::importer::output_channels((*audio_codec_par).ch_layout.nb_channels) as i32;
         file_info.audInfo.sampleRate = (*audio_codec_par).sample_rate as f32;
         file_info.audInfo.sampleType = PrAudioSampleType_kPrAudioSampleType_32BitFloat;
         

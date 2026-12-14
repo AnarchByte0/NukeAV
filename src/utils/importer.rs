@@ -205,3 +205,61 @@ pub fn should_avoid_audio_conform() -> bool {
     
     true // default fallback
 }
+
+/// Number of audio channels handed to the host. Multichannel (5.1/7.1) sources
+/// are downmixed to stereo: After Effects mixes in stereo, and AE/PPro both
+/// accept a stereo clip from any layout.
+pub fn output_channels(source_channels: i32) -> usize {
+    if source_channels > 2 {
+        2
+    } else if source_channels < 1 {
+        1
+    } else {
+        source_channels as usize
+    }
+}
+
+/// Gate which video codecs NukeAV accepts by container extension:
+/// - `.mkv` / `.webm`: accept AV1, VP9, VP8, H.264, and HEVC
+/// - `.mp4` / `.mov` (and others): accept only AV1, VP9, VP8 so Adobe's native
+///   H.264/HEVC MP4/MOV importer is never hijacked.
+pub fn is_supported_import_codec(path: &str, codec_name: &str) -> bool {
+    let ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase());
+    match ext.as_deref() {
+        Some("mkv" | "webm") => matches!(codec_name, "av1" | "vp9" | "vp8" | "h264" | "hevc"),
+        _ => matches!(codec_name, "av1" | "vp9" | "vp8"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_channels_clamps_and_downmixes() {
+        assert_eq!(output_channels(0), 1);
+        assert_eq!(output_channels(1), 1);
+        assert_eq!(output_channels(2), 2);
+        assert_eq!(output_channels(6), 2);
+        assert_eq!(output_channels(8), 2);
+    }
+
+    #[test]
+    fn supported_import_codec_routes_by_container() {
+        assert!(is_supported_import_codec("clip.mkv", "h264"));
+        assert!(is_supported_import_codec("CLIP.MKV", "hevc"));
+        assert!(is_supported_import_codec("clip.webm", "vp9"));
+        assert!(is_supported_import_codec("clip.webm", "av1"));
+        assert!(is_supported_import_codec("clip.webm", "vp8"));
+        assert!(!is_supported_import_codec("clip.mkv", "mpeg2video"));
+
+        assert!(is_supported_import_codec("clip.mp4", "av1"));
+        assert!(is_supported_import_codec("clip.mov", "vp9"));
+        assert!(is_supported_import_codec("clip.mp4", "vp8"));
+        assert!(!is_supported_import_codec("clip.mp4", "h264"));
+        assert!(!is_supported_import_codec("clip.mov", "hevc"));
+    }
+}

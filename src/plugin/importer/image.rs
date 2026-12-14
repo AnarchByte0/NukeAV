@@ -7,8 +7,14 @@ use std::sync::{Arc, Mutex, Condvar};
 use std::time::Duration;
 
 // Constants for decoding logic
-const SEEK_THRESHOLD_FRAMES: i32 = 10;          // Frames ahead before seeking
-const MAX_DECODE_ATTEMPTS: i32 = 1000;          // Max decode loop iterations
+// Long-GOP sources (H.264/HEVC web releases) put keyframes 100-300 frames apart.
+// Decoding forward from the current position is cheaper than seeking back to an
+// earlier keyframe, so only seek for genuinely large jumps.
+const SEEK_THRESHOLD_FRAMES: i32 = 120;         // Frames ahead before seeking
+const MAX_DECODE_ATTEMPTS: i32 = 20000;         // Max decode loop iterations (covers a full long GOP)
+// Cache a small window of frames just before the target so retiming tools
+// (Twixtor, frame blending) and backward scrubbing hit cache.
+const PREROLL_CACHE_FRAMES: i32 = 8;
 const CONDVAR_TIMEOUT_SECS: u64 = 5;            // Condvar wait timeout
 
 // AV_NOPTS_VALUE = INT64_MIN (i64::MIN) per FFmpeg definition
@@ -203,9 +209,11 @@ pub fn worker_thread_loop(
                             let decoded_frame = pts_to_frame(pts, start_time, time_base, avg_frame_rate);
 
                             let mut sw_frame: *mut AVFrame = ptr::null_mut();
-                            let target_frame = if is_hw && decoded_frame >= requested_frame - 1 {
+                            let target_frame = if is_hw && decoded_frame >= requested_frame - PREROLL_CACHE_FRAMES {
                                 sw_frame = av_frame_alloc();
                                 if av_hwframe_transfer_data(sw_frame, ffmpeg.frame, 0) == 0 {
+                                    // Preserve color tags (matrix/range) for YUV->RGB conversion
+                                    av_frame_copy_props(sw_frame, ffmpeg.frame);
                                     (*sw_frame).pts = (*ffmpeg.frame).pts;
                                     (*sw_frame).best_effort_timestamp = (*ffmpeg.frame).best_effort_timestamp;
                                     sw_frame
@@ -263,6 +271,23 @@ pub fn worker_thread_loop(
                                 break;
                             }
                             if decoded_frame < requested_frame {
+                                if decoded_frame >= requested_frame - PREROLL_CACHE_FRAMES {
+                                    let mut cache_guard = cache.0.lock().unwrap_or_else(|e| e.into_inner());
+                                    if !cache_guard.frame_cache.iter().any(|f| f.frame_number == decoded_frame) {
+                                        let cloned = av_frame_clone(target_frame);
+                                        if !cloned.is_null() {
+                                            let limit = crate::utils::importer::get_dynamic_cache_size();
+                                            if cache_guard.frame_cache.len() >= limit
+                                                && let Some(mut oldest) = cache_guard.frame_cache.pop_front() {
+                                                    av_frame_free(&mut oldest.frame);
+                                                }
+                                            cache_guard.frame_cache.push_back(CachedFrame {
+                                                frame_number: decoded_frame,
+                                                frame: cloned,
+                                            });
+                                        }
+                                    }
+                                }
                                 if !sw_frame.is_null() {
                                     av_frame_free(&mut sw_frame);
                                 }
@@ -516,7 +541,9 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
     let sws_flag = if is_hdr_path {
         SWS_BICUBIC as i32  // Higher quality for HDR
     } else {
-        SWS_FAST_BILINEAR as i32  // Fast for SDR
+        // Accurate rounding + full horizontal chroma interpolation avoids
+        // smearing 4:2:0 chroma compared to SWS_FAST_BILINEAR.
+        (SWS_BILINEAR | SWS_ACCURATE_RND | SWS_FULL_CHR_H_INT) as i32
     };
 
     let run_sws = |dst_fmt: AVPixelFormat, dest_data: &mut [*mut u8; 4], dest_linesize: &mut [i32; 4]| -> bool {

@@ -17,8 +17,9 @@ fn pr_time_to_frame(frame_time: i64, fps_num: i64, fps_den: i64) -> i32 {
     if fps_num <= 0 || fps_den <= 0 {
         return 0;
     }
-    let frame = (frame_time as i128 * fps_num as i128)
-        / (fps_den as i128 * TICKS_PER_SEC);
+    let n = frame_time as i128 * fps_num as i128;
+    let d = fps_den as i128 * TICKS_PER_SEC;
+    let frame = if n >= 0 { (n + d / 2) / d } else { 0 };
     frame.clamp(0, i32::MAX as i128) as i32
 }
 

@@ -32,7 +32,7 @@ pub unsafe fn handle_import_selector(
                 (*import_info).canResize = 1;
                 (*import_info).hasSetup = 0;
                 (*import_info).setupOnDblClk = 0;
-                (*import_info).priority = 100;
+                (*import_info).priority = 500;
                 (*import_info).canProvidePeakAudio = 0;
                 (*import_info).canAsync = 1;
                 (*import_info).keepLoaded = 1;

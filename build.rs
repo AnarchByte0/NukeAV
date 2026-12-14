@@ -213,7 +213,7 @@ fn link_ffmpeg_for_skip_build(vcpkg_dir: &Path, triplet: &str, out_dir: &Path) {
     }
 }
 
-fn hack_portfile(vcpkg_dir: &Path) {
+fn hack_portfile(vcpkg_dir: &Path, target_os: &str) {
     let portfile = vcpkg_dir.join("ports").join("ffmpeg").join("portfile.cmake");
     
     // Always start with a clean portfile from git
@@ -224,7 +224,18 @@ fn hack_portfile(vcpkg_dir: &Path) {
 
     let content = fs::read_to_string(&portfile).unwrap();
     
-    let minimal_flags = "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,av1_cuvid,av1_qsv,aac,opus --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,av1_nvenc,av1_amf,av1_qsv,aac,opus,pcm_s16le --enable-parser=vp8,vp9,av1,aac,opus --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg --enable-muxer=webm,matroska,mp4,mov,ipod,null,3gp --enable-bsf=vp9_superframe,extract_extradata,aac_adtstoasc,av1_metadata,av1_frame_merge --enable-protocol=file";
+    let hwaccel_flags = if target_os == "windows" {
+        " --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,vp9_d3d11va,vp9_d3d11va2"
+    } else if target_os == "macos" {
+        " --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox,vp9_videotoolbox"
+    } else {
+        ""
+    };
+
+    let minimal_flags = format!(
+        "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,av1_cuvid,av1_qsv,h264,hevc,aac,opus,ac3,eac3,dca,truehd,mp3,mp2,flac,vorbis,pcm_s16le,pcm_s24le,pcm_f32le{} --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,av1_nvenc,av1_amf,av1_qsv,aac,opus,pcm_s16le --enable-parser=vp8,vp9,av1,h264,hevc,aac,opus,ac3,dca,mlp,mpegaudio,flac,vorbis --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg --enable-muxer=webm,matroska,mp4,mov,ipod,null,3gp --enable-bsf=vp9_superframe,extract_extradata,aac_adtstoasc,av1_metadata,av1_frame_merge --enable-protocol=file",
+        hwaccel_flags
+    );
     
     let new_content = content.replace(
         "set(OPTIONS \"--enable-pic",
@@ -713,7 +724,7 @@ fn main() {
 
         if !bootstrap_vcpkg(&vcpkg_dir, &target_os) { panic!("Failed to bootstrap vcpkg"); }
 
-        hack_portfile(&vcpkg_dir);
+        hack_portfile(&vcpkg_dir, &target_os);
 
         let vcpkg_binary = if target_os == "windows" {
             vcpkg_dir.join("vcpkg.exe")
@@ -749,7 +760,7 @@ fn main() {
         // Even if the pinned checkout failed, a tree without installed
         // headers must still go through install or the build cannot proceed.
         if checkout_status || !ffmpeg_installed {
-            hack_portfile(&vcpkg_dir);
+            hack_portfile(&vcpkg_dir, &target_os);
 
             let vcpkg_binary = if target_os == "windows" {
                 vcpkg_dir.join("vcpkg.exe")

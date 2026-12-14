@@ -6,3 +6,4 @@ sdk/*.zip
 /vcpkg/
 .vcpkg/
 vcpkg-cache/
+sdk/Premiere Pro*

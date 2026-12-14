@@ -6,9 +6,9 @@
 [![Ko-Fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/anarchbyte)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/anarchbyte)
 
-**Native AV1, VP8, and VP9 importer & exporter plugin for Adobe Premiere Pro (2024, 2025, 2026, 2027+) — written in Rust and powered by statically linked FFmpeg.**
+**Native AV1, VP8, VP9, and MKV/WebM (H.264/HEVC) importer & exporter plugin for Adobe Premiere Pro, After Effects, and Media Encoder (2024, 2025, 2026, 2027+) — written in Rust and powered by statically linked FFmpeg.**
 
-Drop `.mkv`, `.webm`, `.mp4`, or `.mov` files with AV1/VP8/VP9 straight onto your Premiere Pro timeline without transcoding, and export back out with hardware acceleration (NVENC, AMF, QSV) or high-quality software encoders.
+Drop `.mkv`, `.webm`, `.mp4`, or `.mov` files straight onto your Premiere Pro or After Effects timeline without transcoding, and export back out with hardware acceleration (NVENC, AMF, QSV) or high-quality software encoders.
 
 ---
 
@@ -48,9 +48,9 @@ No compilation or external FFmpeg install is required — grab the pre-built plu
 
 | Feature | Import (Decode) | Export (Encode) |
 | :--- | :--- | :--- |
-| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8** | **AV1**, **VP9**, **VP8** |
+| **Video Codecs** | **AV1** (`dav1d` / `libaom`), **VP9**, **VP8**, **H.264 / HEVC** (`.mkv`/`.webm`) | **AV1**, **VP9**, **VP8** |
 | **Containers** | `.mkv`, `.webm`, `.mp4`, `.mov` | `.mp4`, `.mkv`, `.webm`, `.3gp` |
-| **Audio Codecs** | Decoded via FFmpeg (`swresample`) | **AAC**, **Opus**, **PCM** (`pcm_s16le`) |
+| **Audio Codecs** | AAC, Opus, AC3/E-AC3, DTS, TrueHD, MP3, FLAC, Vorbis, PCM (`swresample`) | **AAC**, **Opus**, **PCM** (`pcm_s16le`) |
 | **GPU Acceleration** | D3D11VA & CUDA (Windows), Auto-fallback | **NVENC** (NVIDIA), **AMF** (AMD), **QSV** (Intel) |
 | **Color & Bit Depth** | 8-bit, 10-bit+, HDR (32-bit float / 16-bit / 8-bit BGRA) | 8-bit 4:2:0, 10-bit 4:2:0 (HDR), RGBA |
 
@@ -112,6 +112,12 @@ cargo run --release --bin package
 * **`src/utils/`** — `UIBuilder`, UTF-16 helpers, RAM detection, and Adobe preference readers.
 
 </details>
+
+---
+
+## Contributors 🤝
+
+* **[@Loony-dev](https://github.com/Loony-dev)** — H.264/HEVC MKV/WebM import, AC3/DTS/FLAC/MP3 audio codec support, multichannel downmixing, and After Effects 2027 timeline/duration fixes.
 
 ---
 
