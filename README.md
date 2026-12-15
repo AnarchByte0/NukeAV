@@ -16,6 +16,8 @@
 
 [Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [Building from Source](#building-from-source) • [Contributors](https://github.com/AnarchByte0/NukeAV/graphs/contributors)
 
+**English** • [Українська](README.uk.md) • [简体中文](README.zh-CN.md)
+
 </div>
 
 ---
