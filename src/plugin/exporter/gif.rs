@@ -148,6 +148,84 @@ impl PaletteQuantizer {
         }
     }
 
+    /// Write the quantized BGRA pixels as `AV_PIX_FMT_PAL8`: one index per
+    /// pixel (0 = transparent, colors start at 1) and a 256-entry AVPALETTE
+    /// (0xAARRGGBB; the gif encoder takes the low 24 bits and treats the
+    /// lowest-alpha entry as the transparent index).
+    ///
+    /// Must run after `process_frame` on the same pixels so indices match.
+    ///
+    /// # Safety
+    /// `bgra` must point to `height` rows of `stride` bytes; `indices` to
+    /// `height` rows of `out_stride` bytes; `palette_out` to 256 `u32`s.
+    pub unsafe fn write_pal8(
+        &mut self,
+        bgra: *const u8,
+        width: usize,
+        height: usize,
+        stride: usize,
+        indices: *mut u8,
+        out_stride: usize,
+        palette_out: *mut u32,
+    ) {
+        if bgra.is_null() || indices.is_null() || palette_out.is_null() {
+            return;
+        }
+        for i in 0..256 {
+            *palette_out.add(i) = 0;
+        }
+        for (i, c) in self.palette.iter().take(255).enumerate() {
+            *palette_out.add(i + 1) = 0xFF00_0000
+                | ((c[0] as u32) << 16)
+                | ((c[1] as u32) << 8)
+                | c[2] as u32;
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let px = bgra.add(y * stride + x * 4);
+                let idx = if *px.add(3) < 128 {
+                    0u8
+                } else {
+                    (self.nearest(*px.add(2) as i32, *px.add(1) as i32, *px as i32) + 1).min(255)
+                        as u8
+                };
+                *indices.add(y * out_stride + x) = idx;
+            }
+        }
+    }
+
+    /// Write the quantized BGRA pixels as packed RGB8 (3:3:2, red high bits)
+    /// or BGR8 (blue high bits) for gif encoders without PAL8.
+    ///
+    /// # Safety
+    /// Same buffer contract as [`Self::write_pal8`] (no palette output).
+    pub unsafe fn write_packed8(
+        &self,
+        bgra: *const u8,
+        width: usize,
+        height: usize,
+        stride: usize,
+        out: *mut u8,
+        out_stride: usize,
+        bgr: bool,
+    ) {
+        if bgra.is_null() || out.is_null() {
+            return;
+        }
+        for y in 0..height {
+            for x in 0..width {
+                let px = bgra.add(y * stride + x * 4);
+                let (b, g, r) = (*px, *px.add(1), *px.add(2));
+                let packed = if bgr {
+                    (b & 0xE0) | ((g & 0xE0) >> 3) | (r >> 6)
+                } else {
+                    (r & 0xE0) | ((g & 0xE0) >> 3) | (b >> 6)
+                };
+                *out.add(y * out_stride + x) = packed;
+            }
+        }
+    }
+
     unsafe fn process_bayer(&mut self, data: *mut u8, width: usize, height: usize, stride: usize) {
         for y in 0..height {
             for x in 0..width {
@@ -258,6 +336,39 @@ mod tests {
         let pal = median_cut_palette(&samples, 32);
         assert!(pal.len() <= 32);
         assert!(!pal.is_empty());
+    }
+
+    #[test]
+    fn pal8_output_reserves_transparent_slot() {
+        // BGRA: red, transparent, dark blue.
+        let mut frame: Vec<u8> = vec![
+            0, 0, 255, 255, // red
+            10, 20, 30, 0, // transparent
+            200, 0, 0, 255, // blue-ish
+        ];
+        let palette = vec![[255, 0, 0], [0, 0, 200]];
+        let mut q = PaletteQuantizer::new(palette, 3);
+        let mut indices = vec![0u8; 3];
+        let mut pal8 = vec![0u32; 256];
+        unsafe {
+            q.process_frame(frame.as_mut_ptr(), 3, 1, 12);
+            q.write_pal8(
+                frame.as_ptr(),
+                3,
+                1,
+                12,
+                indices.as_mut_ptr(),
+                3,
+                pal8.as_mut_ptr(),
+            );
+        }
+        assert_eq!(indices[0], 1, "red -> palette slot 1");
+        assert_eq!(indices[1], 0, "transparent -> reserved slot 0");
+        assert_eq!(indices[2], 2, "blue -> palette slot 2");
+        assert_eq!(pal8[0], 0, "slot 0 is transparent");
+        assert_eq!(pal8[1], 0xFFFF_0000, "red = 0xAARRGGBB");
+        assert_eq!(pal8[2], 0xFF00_00C8, "blue = 0xAARRGGBB");
+        assert_eq!(pal8[3], 0, "unused slots stay zero");
     }
 
     #[test]

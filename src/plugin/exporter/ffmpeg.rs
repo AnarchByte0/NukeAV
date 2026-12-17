@@ -133,6 +133,25 @@ pub struct FFmpegEncoder {
     gif_quantizer: Option<crate::exporter::gif::PaletteQuantizer>,
     gif_max_colors: usize,
     gif_dither: i32,
+    /// BGRA staging buffer for GIF: sws_scale converts here, the palette
+    /// quantizer consumes it, and the result is written into the PAL8/RGB8
+    /// encoder frame (FFmpeg's gif encoder rejects BGRA).
+    gif_staging: Vec<u8>,
+}
+
+/// Pick a pixel format FFmpeg's gif encoder accepts (it rejects BGRA with
+/// EINVAL). PAL8 is preferred because the exporter always attaches the
+/// median-cut palette; packed RGB8/BGR8 are the fallback.
+pub(crate) fn select_gif_pix_fmt(supported: &[AVPixelFormat]) -> AVPixelFormat {
+    if supported.is_empty() || supported.contains(&AV_PIX_FMT_PAL8) {
+        return AV_PIX_FMT_PAL8;
+    }
+    for pref in [AV_PIX_FMT_RGB8, AV_PIX_FMT_BGR8] {
+        if supported.contains(&pref) {
+            return pref;
+        }
+    }
+    AV_PIX_FMT_PAL8
 }
 
 /// Short name of the output format selected for `fmt_ctx` (e.g. "mp4").
@@ -377,7 +396,11 @@ impl FFmpegEncoder {
         // Pick the best pixel format supported by this specific encoder.
         // Hardware encoders (av1_amf, av1_nvenc, av1_qsv) require p010le for 10-bit
         // and prefer nv12 for 8-bit, whereas software encoders use yuv420p10le / yuv420p.
-        let preferred_fmts: &[AVPixelFormat] = if is_gif || is_webp {
+        let preferred_fmts: &[AVPixelFormat] = if is_gif {
+            // FFmpeg 9's gif encoder supports only rgb8 bgr8 rgb4_byte
+            // bgr4_byte gray pal8; BGRA fails at avcodec_open2 with -22.
+            &[AV_PIX_FMT_PAL8, AV_PIX_FMT_RGB8, AV_PIX_FMT_BGR8]
+        } else if is_webp {
             &[AV_PIX_FMT_BGRA, AV_PIX_FMT_ARGB, AV_PIX_FMT_YUVA420P, AV_PIX_FMT_RGBA]
         } else if want_alpha {
             &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P]
@@ -422,14 +445,28 @@ impl FFmpegEncoder {
                 }
             }
         }
-        // The GIF palette quantizer operates on packed BGRA rows; refuse
-        // any other negotiated format instead of corrupting planes.
-        if is_gif && dst_fmt != AV_PIX_FMT_BGRA {
+        if is_gif {
+            // The generic preference loop above would fall back to a
+            // preferred[0] the encoder may not support; restrict GIF to the
+            // formats it actually accepts.
+            let supported: Vec<AVPixelFormat> = if pix_fmt_list.is_null() {
+                Vec::new()
+            } else {
+                let formats = pix_fmt_list as *const AVPixelFormat;
+                (0..pix_fmt_count as usize)
+                    .map(|i| *formats.add(i))
+                    .collect()
+            };
+            dst_fmt = select_gif_pix_fmt(&supported);
+        }
+        // The GIF path writes paletted/packed frames; never let BGRA (which
+        // the gif encoder rejects) through.
+        if is_gif && !matches!(dst_fmt, AV_PIX_FMT_PAL8 | AV_PIX_FMT_RGB8 | AV_PIX_FMT_BGR8) {
             free_codec_stats_in(codec_ctx);
             avcodec_free_context(&mut codec_ctx);
             avformat_free_context(fmt_ctx);
             return Err(format!(
-                "GIF encoder negotiated unsupported pixel format {} (need BGRA)",
+                "GIF encoder negotiated unsupported pixel format {} (need PAL8/RGB8/BGR8)",
                 dst_fmt
             ));
         }
@@ -1247,9 +1284,12 @@ impl FFmpegEncoder {
             SWS_BILINEAR as i32
         };
 
+        // swscale cannot write PAL8; for GIF it converts to a BGRA staging
+        // buffer that is then quantized into the encoder's paletted frame.
+        let sws_dst_fmt = if is_gif { AV_PIX_FMT_BGRA } else { dst_fmt };
         let sws_ctx = sws_getContext(
             width, height, src_fmt,
-            width, height, dst_fmt,
+            width, height, sws_dst_fmt,
             sws_flag, ptr::null_mut(), ptr::null_mut(), ptr::null()
         );
         if sws_ctx.is_null() {
@@ -1355,6 +1395,18 @@ impl FFmpegEncoder {
             Vec::new()
         };
 
+        let gif_staging = if is_gif {
+            let elems = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+            let mut v: Vec<u8> = Vec::new();
+            if v.try_reserve_exact(elems).is_err() {
+                bail_cleanup!(format!("Failed to allocate GIF staging buffer for {}x{}", width, height));
+            }
+            v.resize(elems, 0);
+            v
+        } else {
+            Vec::new()
+        };
+
         Ok(Self {
             fmt_ctx,
             codec_ctx,
@@ -1379,8 +1431,10 @@ impl FFmpegEncoder {
             has_audio: audio_enabled,
             is_gif,
             gif_quantizer: None,
-            gif_max_colors: gif_max_colors.clamp(2, 256) as usize,
+            // Slot 0 of the PAL8 palette is reserved for transparency.
+            gif_max_colors: gif_max_colors.clamp(2, 255) as usize,
             gif_dither,
+            gif_staging,
         })
     }
 
@@ -1503,15 +1557,33 @@ impl FFmpegEncoder {
                 return Err("Failed to make video frame writable".into());
             }
 
-            let scale_res = sws_scale(
-                self.sws_ctx,
-                src_data.as_ptr(),
-                src_linesize.as_ptr(),
-                0,
-                height,
-                (*self.frame).data.as_mut_ptr(),
-                (*self.frame).linesize.as_mut_ptr(),
-            );
+            let scale_res = if self.is_gif {
+                // swscale cannot write PAL8: convert to the BGRA staging
+                // buffer, quantize, then fill the encoder's paletted frame.
+                let width = (*self.codec_ctx).width.max(1) as usize;
+                let mut dst_data: [*mut u8; 4] =
+                    [self.gif_staging.as_mut_ptr(), ptr::null_mut(), ptr::null_mut(), ptr::null_mut()];
+                let mut dst_linesize: [i32; 4] = [(width * 4) as i32, 0, 0, 0];
+                sws_scale(
+                    self.sws_ctx,
+                    src_data.as_ptr(),
+                    src_linesize.as_ptr(),
+                    0,
+                    height,
+                    dst_data.as_mut_ptr(),
+                    dst_linesize.as_mut_ptr(),
+                )
+            } else {
+                sws_scale(
+                    self.sws_ctx,
+                    src_data.as_ptr(),
+                    src_linesize.as_ptr(),
+                    0,
+                    height,
+                    (*self.frame).data.as_mut_ptr(),
+                    (*self.frame).linesize.as_mut_ptr(),
+                )
+            };
             if scale_res < 0 {
                 return Err(format!(
                     "sws_scale failed: {} ({})",
@@ -1520,26 +1592,22 @@ impl FFmpegEncoder {
                 ));
             }
 
-            // GIF: quantize the BGRA frame onto a fixed palette built from
-            // the first frame (median cut + configured dithering).
+            // GIF: quantize the staged BGRA frame onto a fixed palette built
+            // from the first frame (median cut + configured dithering), then
+            // write it in a format the gif encoder accepts.
             if self.is_gif {
                 let gw = (*self.frame).width as usize;
                 let gh = (*self.frame).height as usize;
-                let stride = (*self.frame).linesize[0].unsigned_abs() as usize;
-                let data0 = (*self.frame).data[0];
-                if data0.is_null() || stride < gw.saturating_mul(4) {
-                    return Err(format!(
-                        "GIF frame data invalid (data null={}, stride={}, width={})",
-                        data0.is_null(),
-                        stride,
-                        gw
-                    ));
+                let stride = gw.saturating_mul(4);
+                if gw == 0 || gh == 0 || self.gif_staging.len() < stride.saturating_mul(gh) {
+                    return Err("GIF staging buffer too small".into());
                 }
+                let staging = self.gif_staging.as_mut_ptr();
                 if self.gif_quantizer.is_none() {
                     let mut samples: Vec<[u8; 3]> = Vec::new();
                     for y in (0..gh).step_by(4) {
                         for x in (0..gw).step_by(16) {
-                            let px = data0.add(y * stride + x * 4);
+                            let px = staging.add(y * stride + x * 4);
                             if *px.add(3) >= 128 {
                                 samples.push([*px.add(2), *px.add(1), *px]);
                             }
@@ -1549,7 +1617,35 @@ impl FFmpegEncoder {
                     self.gif_quantizer = Some(crate::exporter::gif::PaletteQuantizer::new(palette, self.gif_dither));
                 }
                 if let Some(q) = self.gif_quantizer.as_mut() {
-                    q.process_frame(data0, gw, gh, stride);
+                    q.process_frame(staging, gw, gh, stride);
+                    match (*self.codec_ctx).pix_fmt {
+                        AV_PIX_FMT_PAL8 => {
+                            let indices = (*self.frame).data[0];
+                            let palette = (*self.frame).data[1] as *mut u32;
+                            let out_stride = (*self.frame).linesize[0].max(0) as usize;
+                            if indices.is_null() || palette.is_null() || out_stride < gw {
+                                return Err("GIF PAL8 frame buffers are invalid".into());
+                            }
+                            q.write_pal8(staging, gw, gh, stride, indices, out_stride, palette);
+                        }
+                        AV_PIX_FMT_RGB8 | AV_PIX_FMT_BGR8 => {
+                            let out = (*self.frame).data[0];
+                            let out_stride = (*self.frame).linesize[0].max(0) as usize;
+                            if out.is_null() || out_stride < gw {
+                                return Err("GIF packed frame buffers are invalid".into());
+                            }
+                            q.write_packed8(
+                                staging,
+                                gw,
+                                gh,
+                                stride,
+                                out,
+                                out_stride,
+                                (*self.codec_ctx).pix_fmt == AV_PIX_FMT_BGR8,
+                            );
+                        }
+                        fmt => return Err(format!("Unsupported GIF pixel format {}", fmt)),
+                    }
                 }
             }
 
@@ -1925,5 +2021,37 @@ mod tests {
         assert!(mapped.iter().all(|v| (0..=13).contains(v)));
         assert_eq!(svt_preset_str(99), "1");
         assert_eq!(svt_preset_str(-1), "1");
+    }
+
+    #[test]
+    fn gif_pix_fmt_is_never_bgra() {
+        // Exact list FFmpeg 9's gif encoder reports (NukeAV_debug.log).
+        let gif_supported = [
+            AV_PIX_FMT_RGB8,
+            AV_PIX_FMT_BGR8,
+            AV_PIX_FMT_RGB4_BYTE,
+            AV_PIX_FMT_BGR4_BYTE,
+            AV_PIX_FMT_GRAY8,
+            AV_PIX_FMT_PAL8,
+        ];
+        assert_eq!(select_gif_pix_fmt(&gif_supported), AV_PIX_FMT_PAL8);
+        for supported in [
+            gif_supported.to_vec(),
+            vec![AV_PIX_FMT_RGB8, AV_PIX_FMT_GRAY8],
+            vec![AV_PIX_FMT_BGR8],
+            vec![],
+        ] {
+            let chosen = select_gif_pix_fmt(&supported);
+            assert_ne!(chosen, AV_PIX_FMT_BGRA, "supported {supported:?}");
+            assert!(matches!(
+                chosen,
+                AV_PIX_FMT_PAL8 | AV_PIX_FMT_RGB8 | AV_PIX_FMT_BGR8
+            ));
+        }
+        // Packed fallback only when PAL8 is unavailable.
+        assert_eq!(
+            select_gif_pix_fmt(&[AV_PIX_FMT_GRAY8, AV_PIX_FMT_BGR8]),
+            AV_PIX_FMT_BGR8
+        );
     }
 }

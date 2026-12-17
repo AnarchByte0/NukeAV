@@ -66,6 +66,44 @@ fn gcd(mut a: i64, mut b: i64) -> i64 {
     a.abs().max(1)
 }
 
+/// Ticks per second in Premiere's `PrTime` timebase.
+const TICKS_PER_SEC: i64 = 254_016_000_000;
+
+/// Convert a `PrTime` frame duration (ticks per frame) into a reduced
+/// frames-per-second rational `(num, den)`.
+///
+/// Returns `None` when the value cannot be a real frame rate: non-positive
+/// input, a reduced numerator/denominator that does not fit `i32` (the host
+/// can hand back garbage `PrTime` values for some export dialog states, e.g.
+/// one coprime to `TICKS_PER_SEC` yields `254016000000` which wraps to
+/// `612929536` as `i32`), or an implausible rate (< 0.1 or > 1000 fps).
+pub(crate) fn fps_rational_from_ticks(ticks: i64) -> Option<(i32, i32)> {
+    if ticks <= 0 {
+        return None;
+    }
+    let g = gcd(TICKS_PER_SEC, ticks);
+    let num = TICKS_PER_SEC / g;
+    let den = ticks / g;
+    if num <= 0 || den <= 0 || num > i32::MAX as i64 || den > i32::MAX as i64 {
+        return None;
+    }
+    let fps = num as f64 / den as f64;
+    if !(0.1..=1000.0).contains(&fps) {
+        return None;
+    }
+    Some((num as i32, den as i32))
+}
+
+/// Ticks per frame for a validated rational, using `i128` so a large
+/// denominator cannot overflow.
+pub(crate) fn ticks_from_fps_rational(num: i32, den: i32) -> i64 {
+    if num <= 0 || den <= 0 {
+        return TICKS_PER_SEC / 30;
+    }
+    let ticks = TICKS_PER_SEC as i128 * den as i128 / num as i128;
+    i64::try_from(ticks).unwrap_or(TICKS_PER_SEC / 30)
+}
+
 #[allow(unused_variables)]
 fn log_debug(msg: &str) {
     #[cfg(debug_assertions)]
@@ -147,20 +185,42 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                         
                         // 1. Get FPS
                         let mut val: exParamValues = core::mem::zeroed();
+                        let mut fps_query_ok = false;
                         if let Some(get_param_value) = param_suite.GetParamValue {
-                            get_param_value(export_rec.exporterPluginID, 0, ADBEVideoFPS.as_ptr() as *const c_char, &mut val);
+                            fps_query_ok = get_param_value(export_rec.exporterPluginID, 0, ADBEVideoFPS.as_ptr() as *const c_char, &mut val) == 0;
                         }
-                        const TICKS_PER_SEC: i64 = 254_016_000_000;
-                        let ticks_per_frame_raw = val.value.__bindgen_anon_1.timeValue;
-                        // 0 = failed query, -1 = "Custom" sentinel. The render
-                        // loop advances by this value, so a non-positive value
-                        // would hang the export forever.
-                        let ticks_per_frame = if ticks_per_frame_raw > 0 {
-                            ticks_per_frame_raw
+                        // Only trust the union when the query succeeded; the
+                        // host may otherwise leave stale/garbage bytes.
+                        let ticks_per_frame_raw = if fps_query_ok {
+                            val.value.__bindgen_anon_1.timeValue
                         } else {
-                            TICKS_PER_SEC / 30
+                            0
                         };
-                        log_debug(&format!("ticks_per_frame: {} (raw {})", ticks_per_frame, ticks_per_frame_raw));
+                        // The sequence's own frame rate is an independent
+                        // source when the param is missing/garbage.
+                        let mut info_ticks: i64 = 0;
+                        if !info_suite_ptr.is_null() {
+                            let info_suite = &*(info_suite_ptr as *const PrSDKExportInfoSuite);
+                            if let Some(get_src_info) = info_suite.GetExportSourceInfo {
+                                let mut info_val: PrParam = core::mem::zeroed();
+                                if get_src_info(export_rec.exporterPluginID, PrExportSourceInfoSelector_kExportInfo_VideoFrameRate, &mut info_val) == 0 {
+                                    info_ticks = info_val.__bindgen_anon_1.mInt64;
+                                }
+                            }
+                        }
+                        // 0 = failed query, -1 = "Custom" sentinel, and the host
+                        // sometimes reports garbage. Validate the reduced
+                        // rational (fits i32, plausible rate) and fall back to
+                        // the sequence rate, then 30 fps. The render loop
+                        // advances by this value, so it must stay positive.
+                        let (fps_num, fps_den) = fps_rational_from_ticks(ticks_per_frame_raw)
+                            .or_else(|| fps_rational_from_ticks(info_ticks))
+                            .unwrap_or((30, 1));
+                        let ticks_per_frame = ticks_from_fps_rational(fps_num, fps_den);
+                        log_debug(&format!(
+                            "ticks_per_frame: {} (raw {}, info {}, fps {}/{})",
+                            ticks_per_frame, ticks_per_frame_raw, info_ticks, fps_num, fps_den
+                        ));
                         
                         // 2. Init Renderer
                         let mut video_render_id: csSDK_uint32 = 0;
@@ -490,14 +550,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 height = timeline_height;
                             }
 
-                            // FPS as rational: fps = TICKS_PER_SEC / ticks_per_frame
-                            // Use integer arithmetic to avoid precision loss
-                            let fps_den_raw = ticks_per_frame as i64;
-                            // Reduce to a small exact rational (e.g. 30000/1001)
-                            // so it fits AVRational and preserves 29.97, 23.976, ...
-                            let g = gcd(TICKS_PER_SEC, fps_den_raw);
-                            let fps_num = TICKS_PER_SEC / g;
-                            let fps_den = fps_den_raw / g;
+                            // fps_num/fps_den were validated, reduced and
+                            // range-checked when the frame rate was read.
                             let fps = fps_num as f64 / fps_den as f64;
                             
                             // Get Platform Path
@@ -545,8 +599,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         candidate,
                                                         width,
                                                         height,
-                                                        fps_num as i32,
-                                                        fps_den as i32,
+                                                        fps_num,
+                                                        fps_den,
                                                         par_num,
                                                         par_den,
                                                         (target_bitrate * 1000000.0) as i64,
@@ -608,8 +662,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     vcodec,
                                                     width,
                                                     height,
-                                                    fps_num as i32,
-                                                    fps_den as i32,
+                                                    fps_num,
+                                                    fps_den,
                                                     par_num,
                                                     par_den,
                                                     (target_bitrate * 1000000.0) as i64,
@@ -1009,7 +1063,57 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_codec_name_for, target_file_size_bitrate};
+    use super::{audio_codec_name_for, fps_rational_from_ticks, ticks_from_fps_rational, target_file_size_bitrate, TICKS_PER_SEC};
+
+    /// Exact PrTime frame durations as Premiere's frame-rate dropdown
+    /// reports them (see params.rs `add_dropdown_item_time`).
+    const STANDARD_RATES: &[(i64, (i32, i32))] = &[
+        (10_594_584_000, (24000, 1001)), // 23.976
+        (10_584_000_000, (24, 1)),
+        (10_160_640_000, (25, 1)),
+        (8_475_667_200, (30000, 1001)), // 29.97
+        (8_467_200_000, (30, 1)),
+        (4_237_833_600, (60000, 1001)), // 59.94
+        (4_233_600_000, (60, 1)),
+        (2_116_800_000, (120, 1)),
+        (TICKS_PER_SEC, (1, 1)),
+        (1_058_400_000, (240, 1)),
+    ];
+
+    #[test]
+    fn fps_rational_standard_rates() {
+        // NTSC rates must stay exact (e.g. 30000/1001), not round to 30.
+        for &(ticks, expected) in STANDARD_RATES {
+            assert_eq!(fps_rational_from_ticks(ticks), Some(expected), "ticks {ticks}");
+        }
+    }
+
+    #[test]
+    fn fps_rational_roundtrips_ticks() {
+        for &(ticks, _) in STANDARD_RATES {
+            let (num, den) = fps_rational_from_ticks(ticks).expect("valid rate");
+            assert_eq!(ticks_from_fps_rational(num, den), ticks);
+        }
+    }
+
+    #[test]
+    fn fps_rational_rejects_garbage() {
+        // Exact garbage from the NukeAV_debug.log (Issue #4): ticks coprime to
+        // TICKS_PER_SEC reduce to 254016000000/ticks, which wraps as i32 to
+        // 612929536/-123182569.
+        assert_eq!(fps_rational_from_ticks(8_466_752_023), None);
+        assert_eq!(fps_rational_from_ticks(4_171_784_727), None);
+        assert_eq!(fps_rational_from_ticks(i64::MAX), None);
+        // Non-positive values (failed query, Custom sentinel).
+        assert_eq!(fps_rational_from_ticks(0), None);
+        assert_eq!(fps_rational_from_ticks(-1), None);
+        assert_eq!(fps_rational_from_ticks(i64::MIN), None);
+        // Implausible extremes.
+        assert_eq!(fps_rational_from_ticks(TICKS_PER_SEC / 100_000), None);
+        // The defaults are always usable.
+        assert_eq!(ticks_from_fps_rational(30, 1), TICKS_PER_SEC / 30);
+        assert_eq!(ticks_from_fps_rational(0, 0), TICKS_PER_SEC / 30);
+    }
 
     #[test]
     fn audio_codec_name_mapping() {
