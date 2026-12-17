@@ -883,6 +883,21 @@ impl FFmpegEncoder {
             avformat_free_context(fmt_ctx);
             return Err(format!("Failed to open video codec: {} ({})", err_str, err));
         }
+        crate::log_debug!(
+            "Video encoder '{}' opened: {}x{} pix_fmt={} time_base={}/{} fps={}/{} bitrate={} mode={} gop={} threads={}",
+            vcodec_name,
+            width,
+            height,
+            (*codec_ctx).pix_fmt,
+            (*codec_ctx).time_base.num,
+            (*codec_ctx).time_base.den,
+            fps_num,
+            fps_den,
+            (*codec_ctx).bit_rate,
+            bitrate_mode,
+            (*codec_ctx).gop_size,
+            (*codec_ctx).thread_count
+        );
 
         if avcodec_parameters_from_context((*stream).codecpar, codec_ctx) < 0 {
             { free_codec_stats_in(codec_ctx); avcodec_free_context(&mut codec_ctx as *mut _); }
@@ -1112,6 +1127,15 @@ impl FFmpegEncoder {
                     audio_codec_name, err_str, err
                 ));
             }
+            crate::log_debug!(
+                "Audio encoder '{}' opened: {}ch/{}Hz sample_fmt={} frame_size={} bitrate={}",
+                audio_codec_name,
+                audio_out_channels,
+                (*audio_codec_ctx).sample_rate,
+                (*audio_codec_ctx).sample_fmt,
+                (*audio_codec_ctx).frame_size,
+                (*audio_codec_ctx).bit_rate
+            );
 
             if avcodec_parameters_from_context((*audio_stream).codecpar, audio_codec_ctx) < 0 {
                 avcodec_free_context(&mut audio_codec_ctx as *mut _);
@@ -1270,6 +1294,12 @@ impl FFmpegEncoder {
                 write_header_res
             ));
         }
+        crate::log_debug!(
+            "Output '{}' header written: container '{}', movflags '{}'",
+            output_path,
+            output_format_name(fmt_ctx),
+            movflags.unwrap_or("(none)")
+        );
 
         let src_fmt = if colorspace == 1 || colorspace == 2 {
             AV_PIX_FMT_BGRA64LE

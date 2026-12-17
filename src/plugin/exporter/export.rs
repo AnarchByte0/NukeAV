@@ -213,14 +213,26 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                         // rational (fits i32, plausible rate) and fall back to
                         // the sequence rate, then 30 fps. The render loop
                         // advances by this value, so it must stay positive.
-                        let (fps_num, fps_den) = fps_rational_from_ticks(ticks_per_frame_raw)
-                            .or_else(|| fps_rational_from_ticks(info_ticks))
-                            .unwrap_or((30, 1));
+                        let param_fps = fps_rational_from_ticks(ticks_per_frame_raw);
+                        let info_fps = fps_rational_from_ticks(info_ticks);
+                        let (fps_num, fps_den, fps_source) = match (param_fps, info_fps) {
+                            (Some((n, d)), _) => (n, d, "ADBEVideoFPS"),
+                            (None, Some((n, d))) => (n, d, "sequence frame rate"),
+                            (None, None) => (30, 1, "default 30 fps"),
+                        };
                         let ticks_per_frame = ticks_from_fps_rational(fps_num, fps_den);
-                        log_debug(&format!(
-                            "ticks_per_frame: {} (raw {}, info {}, fps {}/{})",
-                            ticks_per_frame, ticks_per_frame_raw, info_ticks, fps_num, fps_den
-                        ));
+                        // Release-visible: this line is the key diagnostic when
+                        // an export fails with "Invalid frame rate".
+                        crate::log_debug!(
+                            "Frame rate: {}/{} from {} (param ticks {}, sequence ticks {}, frame duration {} ticks)",
+                            fps_num, fps_den, fps_source, ticks_per_frame_raw, info_ticks, ticks_per_frame
+                        );
+                        if ticks_per_frame_raw > 0 && param_fps.is_none() {
+                            crate::log_debug!(
+                                "ADBEVideoFPS returned an implausible frame duration ({} ticks); ignored",
+                                ticks_per_frame_raw
+                            );
+                        }
                         
                         // 2. Init Renderer
                         let mut video_render_id: csSDK_uint32 = 0;
