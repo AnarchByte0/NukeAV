@@ -1,0 +1,116 @@
+# NukeAV Roadmap
+
+Where NukeAV is heading after the 5.1.x line. This is a priorities document,
+not a promise of dates: items move when someone implements and verifies them.
+Status values: **Planned**, **Researching**, **Help wanted**, **Done**.
+
+The comparison columns below reflect the public product pages of
+[AfterCodecs](https://www.autokroma.com/AfterCodecs) (exporter) and
+[Influx](https://www.autokroma.com/Influx) (importer) as of December 2026.
+
+## Where NukeAV is behind today (honest gap table)
+
+| Capability | NukeAV | AfterCodecs / Influx | Status |
+| :--- | :--- | :--- | :--- |
+| ProRes export (422 LT/HQ, 4444, XQ) | No | AfterCodecs: yes (8 profiles) | Planned |
+| HAP export (HAP, HAP Q, alpha) | Import only | AfterCodecs: yes (4 codecs) | Planned |
+| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB | No (4:2:0 only) | AfterCodecs: yes | Planned |
+| Multi-render markers (batch export per marker) | No | AfterCodecs: yes | Researching |
+| Export each audio track as its own file | No | AfterCodecs: yes | Researching |
+| macOS signing / notarization | Manual `xattr` de-quarantine | Commercial signed builds | Help wanted |
+| Commercial support | Community (GitHub) | Paid support | Ongoing |
+
+Where NukeAV is already ahead: it is free and open source (GPLv3),
+combines import **and** export in one plugin, and exports AV1 / VP9 / VP8 /
+GIF / WebP (including WebM alpha) with NVENC / AMF / QSV / VideoToolbox or
+SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
+
+## Prioritized work
+
+### P1 - Codec parity (highest user value)
+
+#### 1. ProRes export
+- **Why:** the most requested delivery codec for editing/archival; AfterCodecs
+  sells this exact feature (including on Windows).
+- **Scope:** enable FFmpeg's native `prores_ks` encoder in `build.rs`, add a
+  ProRes entry to the codec list, force the MOV container, expose profile
+  (Proxy/LT/422/HQ/4444/XQ) and map quality to the encoder's `qscale`.
+- **Acceptance criteria:** 422 HQ and 4444 (with alpha) files open in Premiere,
+  QuickTime and `ffprobe` with the expected profile; unit tests for the
+  profile mapping; container validation rejects non-MOV selections.
+- **Notes:** verify the encoder list against the pinned FFmpeg 9.1 build
+  before implementing; alpha needs a `yuva444p10le` path in the exporter.
+- **Effort:** M
+
+#### 2. HAP export
+- **Why:** HAP is the standard for fast playback of high-resolution
+  intermediate footage; we already import it.
+- **Scope:** enable the native `hap`, `hap_q` and `hap_alpha` encoders, MOV
+  container, expose the variant dropdown.
+- **Acceptance criteria:** exported HAP/HAP Q/HAP alpha files round-trip
+  through NukeAV's own importer and play in Premiere.
+- **Notes:** HAP uses Snappy + DXT compression inside FFmpeg; confirm the
+  pinned build includes the encoder and measure throughput before shipping.
+- **Effort:** M
+
+#### 3. 4:2:2 / 4:4:4 chroma (and x264 RGB)
+- **Why:** needed for compositing, keying, UV/alpha passes and broadcast.
+- **Scope:** add a chroma-subsampling choice for H.264/H.265, extend
+  `sws_getContext` target formats (`yuv422p(10le)`, `yuv444p(10le)`), update
+  profile guards (VP9 already refuses 4:2:0-incompatible profiles) and
+  hardware-encoder fallbacks (most HW encoders are 4:2:0 only).
+- **Acceptance criteria:** x264 High 4:2:2 / 4:4:4 and x265 Main 4:2:2 / 4:4:4
+  outputs decode cleanly; selecting 4:2:2 with an HW encoder falls back to
+  software or reports a clear error.
+- **Effort:** M-L
+
+### P2 - Workflow features
+
+#### 4. Multi-render markers
+- **Why:** batch-export ranges of a sequence in one pass (AfterCodecs feature).
+- **Scope:** research how the host drives per-marker renders. Note: the 26.0
+  SDK headers contain no `MultiRender` symbol, so the mechanism must be
+  traced from the host behaviour and the SDK docs in `sdk/` before design.
+- **Acceptance criteria:** a sequence with N markers produces N files named
+  from the marker comments; documented in the README.
+- **Effort:** L (research-heavy)
+
+#### 5. Per-track audio export
+- **Why:** OBS-style multi-track recordings and stem delivery.
+- **Scope:** determine whether the host requests separate audio files or the
+  exporter must create multiple audio streams; implement and document.
+- **Acceptance criteria:** a 3-track source yields 3 audio files (or streams)
+  matching the source tracks.
+- **Effort:** M-L
+
+### P3 - Compatibility and trust
+
+#### 6. macOS signing and notarization
+- **Why:** users currently have to run `xattr -rd com.apple.quarantine`.
+- **Scope:** Developer ID signing + notarization in the release workflow
+  (requires an Apple certificate in CI secrets).
+- **Acceptance criteria:** the macOS bundle installs without Gatekeeper
+  warnings on a clean machine.
+- **Effort:** S-M (mostly CI/secrets)
+
+#### 7. Project maturity
+- Keep a regular release cadence with green CI on Windows and macOS.
+- Issue templates that ask for `NukeAV_debug.log` + `ffprobe` output (the
+  release-visible diagnostics added in the 5.1.x line make reports actionable).
+- Growing test coverage for every fixed bug (no fix without a regression test).
+- Sponsorship (Ko-fi / BMC) funds codec, CI and hardware testing time.
+
+## Non-goals
+
+- Supporting Adobe hosts older than 2024 - NukeAV targets 2024-2027+.
+- Hijacking Adobe's native `.mp4`/`.mov` H.264/HEVC importer by default
+  (`override_mp4`/`override_mov` stay opt-in).
+- Shipping a proprietary or paid tier - NukeAV stays GPLv3.
+- Bundling Adobe's SDK headers (proprietary; users supply them, see README).
+
+## Contributing
+
+Pick any item, open an issue first to agree on the design, and read the
+`adobe-sdk-contract-check`, `rust-deep-review` and `rust-verify-gate` skills
+if you work with an agent. Every change must keep `cargo test`, clippy with
+`-D warnings`, and the real Windows/macOS release builds green.

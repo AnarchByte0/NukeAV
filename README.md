@@ -14,7 +14,7 @@
 [![Ko-Fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/anarchbyte)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/anarchbyte)
 
-[Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [Building from Source](#building-from-source) • [Contributors](https://github.com/AnarchByte0/NukeAV/graphs/contributors)
+[Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [Building from Source](#building-from-source) • [Roadmap](ROADMAP.md) • [Contributors](https://github.com/AnarchByte0/NukeAV/graphs/contributors)
 
 **English** • [Українська](README.uk.md) • [简体中文](README.zh-CN.md)
 
