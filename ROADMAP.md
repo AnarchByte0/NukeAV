@@ -12,7 +12,7 @@ The comparison columns below reflect the public product pages of
 
 | Capability | NukeAV | AfterCodecs / Influx | Status |
 | :--- | :--- | :--- | :--- |
-| ProRes export (422 LT/HQ, 4444, XQ) | No | AfterCodecs: yes (8 profiles) | Planned |
+| ProRes export (422 LT/HQ, 4444, XQ) | Yes (`prores_ks`, 6 profiles, MOV) | AfterCodecs: yes (8 profiles) | Done (needs Premiere verification) |
 | HAP export (HAP, HAP Q, alpha) | Import only | AfterCodecs: yes (4 codecs) | Planned |
 | 4:2:2 / 4:4:4 H.264/H.265, x264 RGB | No (4:2:0 only) | AfterCodecs: yes | Planned |
 | Multi-render markers (batch export per marker) | No | AfterCodecs: yes | Researching |
@@ -29,28 +29,32 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
 
 ### P1 - Codec parity (highest user value)
 
-#### 1. ProRes export
+#### 1. ProRes export - implemented (unreleased)
 - **Why:** the most requested delivery codec for editing/archival; AfterCodecs
   sells this exact feature (including on Windows).
-- **Scope:** enable FFmpeg's native `prores_ks` encoder in `build.rs`, add a
-  ProRes entry to the codec list, force the MOV container, expose profile
-  (Proxy/LT/422/HQ/4444/XQ) and map quality to the encoder's `qscale`.
-- **Acceptance criteria:** 422 HQ and 4444 (with alpha) files open in Premiere,
-  QuickTime and `ffprobe` with the expected profile; unit tests for the
-  profile mapping; container validation rejects non-MOV selections.
-- **Notes:** verify the encoder list against the pinned FFmpeg 9.1 build
-  before implementing; alpha needs a `yuva444p10le` path in the exporter.
-- **Effort:** M
+- **What was done:** `prores_ks` enabled in `build.rs` (verified
+  `CONFIG_PRORES_KS_ENCODER=1` in the pinned FFmpeg 9.1 build), new
+  `NukP` exporter with the MOV family only, profile dropdown
+  (422 Proxy/LT/422/HQ/4444/4444 XQ) mapped to the encoder's private
+  `profile` option, `yuv422p10le`/`yuv444p10le` negotiation, extension and
+  container validation.
+- **Remaining:** Premiere-side verification with real footage, and 4444
+  alpha (`yuva444p10le`, currently rejected explicitly).
+- **Verified locally:** ignored integration test
+  `prores_export_roundtrip_with_real_ffmpeg` encodes two frames and probes
+  the MOV (`codec_id == AV_CODEC_ID_PRORES`).
 
 #### 2. HAP export
 - **Why:** HAP is the standard for fast playback of high-resolution
   intermediate footage; we already import it.
-- **Scope:** enable the native `hap`, `hap_q` and `hap_alpha` encoders, MOV
-  container, expose the variant dropdown.
+- **Scope:** the `hap` encoder is a single FFmpeg encoder whose `format`
+  option selects HAP / HAP alpha / HAP Q; enable it plus the vcpkg
+  `snappy` feature, then add a `NukP`-style MOV exporter variant.
 - **Acceptance criteria:** exported HAP/HAP Q/HAP alpha files round-trip
   through NukeAV's own importer and play in Premiere.
-- **Notes:** HAP uses Snappy + DXT compression inside FFmpeg; confirm the
-  pinned build includes the encoder and measure throughput before shipping.
+- **Notes:** verified from the FFmpeg 9.1 sources that
+  `hap_encoder_deps="libsnappy"` and the current vcpkg build passes
+  `--disable-libsnappy`, so the encoder is compiled out today.
 - **Effort:** M
 
 #### 3. 4:2:2 / 4:4:4 chroma (and x264 RGB)

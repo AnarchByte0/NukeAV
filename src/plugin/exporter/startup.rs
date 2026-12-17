@@ -51,6 +51,12 @@ pub unsafe fn handle_startup(param1: *mut c_void) -> prMALError {
             crate::str_to_utf16("WebP (Nuke)", core::ptr::addr_of_mut!(info.fileTypeName) as *mut prUTF16Char, 256);
             crate::str_to_utf16("webp", core::ptr::addr_of_mut!(info.fileTypeDefaultExtension) as *mut prUTF16Char, 256);
 
+        } else if info.exportReqIndex == 7 {
+            info.fileType = u32::from_be_bytes(*b"NukP");
+            info.classID = class_id;
+            crate::str_to_utf16("ProRes (Nuke)", core::ptr::addr_of_mut!(info.fileTypeName) as *mut prUTF16Char, 256);
+            crate::str_to_utf16("mov", core::ptr::addr_of_mut!(info.fileTypeDefaultExtension) as *mut prUTF16Char, 256);
+
         } else {
             return crate::PrExportReturnValue_exportReturn_IterateExporterDone as prMALError;
         }
@@ -67,7 +73,7 @@ pub unsafe fn handle_startup(param1: *mut c_void) -> prMALError {
         info.isCacheable = 1;
         info.canConformToMatchParams = 1;
         
-        if info.exportReqIndex < 6 {
+        if info.exportReqIndex < 7 {
             return crate::PrExportReturnValue_exportReturn_IterateExporter as prMALError;
         } else {
             return malNoError as prMALError;

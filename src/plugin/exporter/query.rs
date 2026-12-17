@@ -195,7 +195,11 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
         }
     }
     
-    let fps = 254016000000.0 / (fps_ticks as f64);
+    // The host can report a garbage PrTime here too; never show a wrapped rate.
+    let fps = match crate::exporter::export::fps_rational_from_ticks(fps_ticks) {
+        Some((num, den)) => num as f64 / den as f64,
+        None => 30.0,
+    };
     
     if sr.exportVideo != 0 {
         let file_type = sr.privateData as usize as u32;
@@ -203,6 +207,12 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
             "VP9"
         } else if file_type == u32::from_be_bytes(*b"Nuk8") {
             "VP8"
+        } else if file_type == u32::from_be_bytes(*b"NukP") {
+            "ProRes"
+        } else if file_type == u32::from_be_bytes(*b"NukH") {
+            "H.264"
+        } else if file_type == u32::from_be_bytes(*b"NukV") {
+            "HEVC"
         } else {
             "AV1"
         };
@@ -231,6 +241,8 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
             || rec.fileType == u32::from_be_bytes(*b"Nuk9")
         {
             7 // webm
+        } else if rec.fileType == u32::from_be_bytes(*b"NukP") {
+            4 // mov
         } else {
             1 // mp4
         };
@@ -373,6 +385,7 @@ pub(crate) fn validate_codec_container(
     let nuk_9 = u32::from_be_bytes(*b"Nuk9");
     let nuk_h = u32::from_be_bytes(*b"NukH");
     let nuk_v = u32::from_be_bytes(*b"NukV");
+    let nuk_p = u32::from_be_bytes(*b"NukP");
     let is_mov = matches!(container, 4..=6);
     if file_type == nuk_8 {
         if container != 0 && container != 7 {
@@ -391,6 +404,15 @@ pub(crate) fn validate_codec_container(
             return Some(OutputSettingsError::IncompatibleVideoCodec);
         }
         if colorspace == 3 && encoder_choice != 1 {
+            return Some(OutputSettingsError::InvalidPixelFormat);
+        }
+    } else if file_type == nuk_p {
+        // ProRes is a QuickTime codec: the MOV family only.
+        if !is_mov {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+        // 4444 alpha is not implemented in this pipeline yet.
+        if colorspace == 3 {
             return Some(OutputSettingsError::InvalidPixelFormat);
         }
     } else if file_type == u32::from_be_bytes(*b"NukG")
@@ -548,6 +570,25 @@ mod tests {
         );
         assert_eq!(
             validate_codec_container(ft(b"NukW"), 1, 1, 0),
+            Some(OutputSettingsError::InvalidPixelFormat)
+        );
+    }
+
+    #[test]
+    fn prores_requires_mov_family() {
+        for c in [4, 5, 6] {
+            assert_eq!(validate_codec_container(ft(b"NukP"), c, 0, 0), None);
+            assert_eq!(validate_codec_container(ft(b"NukP"), c, 1, 0), None);
+        }
+        for c in [0, 1, 2, 3, 7] {
+            assert_eq!(
+                validate_codec_container(ft(b"NukP"), c, 0, 0),
+                Some(OutputSettingsError::IncompatibleVideoCodec)
+            );
+        }
+        // 4444 alpha is not implemented yet.
+        assert_eq!(
+            validate_codec_container(ft(b"NukP"), 4, 3, 0),
             Some(OutputSettingsError::InvalidPixelFormat)
         );
     }

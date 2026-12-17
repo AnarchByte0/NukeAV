@@ -10,7 +10,14 @@ use crate::*;
 /// stay interpretable; legacy values outside the offered set are coerced
 /// to `default_container` in `rebuild_dropdowns`.
 pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)] {
-    if file_type == u32::from_be_bytes(*b"Nuk8") {
+    if file_type == u32::from_be_bytes(*b"NukP") {
+        // ProRes is a QuickTime codec: MOV family only.
+        &[
+            (4, "QuickTime (.mov)"),
+            (5, "Hybrid MOV (.mov)"),
+            (6, "Fragmented MOV (.mov)"),
+        ]
+    } else if file_type == u32::from_be_bytes(*b"Nuk8") {
         &[
             (0, "Matroska Video (.mkv)"),
             (7, "WebM Video (.webm)"),
@@ -48,7 +55,9 @@ pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)
 /// (faststart) is the AV1 default because post-export XMP injection by
 /// Premiere corrupts purely fragmented MP4 sample offsets.
 pub(crate) fn default_container(file_type: u32) -> i32 {
-    if file_type == u32::from_be_bytes(*b"Nuk8") || file_type == u32::from_be_bytes(*b"Nuk9") {
+    if file_type == u32::from_be_bytes(*b"NukP") {
+        4 // QuickTime .mov
+    } else if file_type == u32::from_be_bytes(*b"Nuk8") || file_type == u32::from_be_bytes(*b"Nuk9") {
         7
     } else {
         1
@@ -298,6 +307,7 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             let nuka = u32::from_be_bytes(*b"NukA");
                             let nuk8 = u32::from_be_bytes(*b"Nuk8");
                             let nuk9 = u32::from_be_bytes(*b"Nuk9");
+                            let nukp = u32::from_be_bytes(*b"NukP");
                             
                              if file_type == nuka {
                                 let codec_group = b"NukeAV1EncodingGroup\0";
@@ -358,6 +368,18 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                                 let adv_group = b"NukeAdvancedGroup\0";
                                 builder.add_group(ADBEVideoTabGroup, adv_group, "Advanced Settings");
                                 builder.add_float_param(adv_group, b"NukeVP9KeyFrame\0", "Key Frame Distance", 33.0, 1.0, 300.0);
+                             } else if file_type == nukp {
+                                // Values match AV_PROFILE_PRORES_* so they
+                                // can be passed to the encoder unchanged.
+                                let codec_group = b"NukeProResEncodingGroup\0";
+                                builder.add_group(ADBEVideoTabGroup, codec_group, "Encoding Settings");
+                                builder.add_dropdown(codec_group, b"NukeProResProfile\0", "Profile", 3);
+                                builder.add_dropdown_item(b"NukeProResProfile\0", 0, "422 Proxy");
+                                builder.add_dropdown_item(b"NukeProResProfile\0", 1, "422 LT");
+                                builder.add_dropdown_item(b"NukeProResProfile\0", 2, "422");
+                                builder.add_dropdown_item(b"NukeProResProfile\0", 3, "422 HQ");
+                                builder.add_dropdown_item(b"NukeProResProfile\0", 4, "4444");
+                                builder.add_dropdown_item(b"NukeProResProfile\0", 5, "4444 XQ");
                              }
                             
                             // 4. Multiplexer Settings
@@ -487,6 +509,9 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
                             set_name(b"NukeVP9Profile\0", "Profile");
                             set_name(b"NukeAdvancedGroup\0", "Advanced Settings");
                             set_name(b"NukeVP9KeyFrame\0", "Key Frame Distance");
+                        } else if file_type == u32::from_be_bytes(*b"NukP") {
+                            set_name(b"NukeProResEncodingGroup\0", "Encoding Settings");
+                            set_name(b"NukeProResProfile\0", "Profile");
                         }
                         
                         if let Some(release_suite) = basic_suite.ReleaseSuite {
@@ -552,6 +577,10 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     let is_vp8_or_vp9 = file_type == u32::from_be_bytes(*b"Nuk8")
         || file_type == u32::from_be_bytes(*b"Nuk9");
     set_hidden(b"NukeIncludeAlpha\0", !(is_vp8_or_vp9 && container == 7));
+
+    // ProRes is intra-only constant quality: no 2-pass statistics.
+    let is_prores = file_type == u32::from_be_bytes(*b"NukP");
+    set_hidden(b"NukeMultipass\0", is_prores);
 }
 
 unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_suite: &PrSDKExportParamSuite) {
@@ -880,6 +909,7 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
 
     let nuka = u32::from_be_bytes(*b"NukA");
     let nuk9 = u32::from_be_bytes(*b"Nuk9");
+    let nukp = u32::from_be_bytes(*b"NukP");
 
     if file_type == nuka {
         let encoder_id = b"NukeAV1Encoder\0";
@@ -922,6 +952,15 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
             (1, "Profile 1 (8-bit 4:2:2/4:4:4)"),
             (2, "Profile 2 (10/12-bit 4:2:0)"),
             (3, "Profile 3 (10/12-bit 4:2:2/4:4:4)"),
+        ]);
+    } else if file_type == nukp {
+        rebuild_int_dropdown(b"NukeProResProfile\0", &[
+            (0, "422 Proxy"),
+            (1, "422 LT"),
+            (2, "422"),
+            (3, "422 HQ"),
+            (4, "4444"),
+            (5, "4444 XQ"),
         ]);
     }
 }
@@ -973,6 +1012,8 @@ mod tests {
         assert_eq!(default_container(ft(b"NukA")), 1);
         assert_eq!(default_container(ft(b"Nuk9")), 7);
         assert_eq!(default_container(ft(b"Nuk8")), 7);
+        // ProRes is a QuickTime codec.
+        assert_eq!(default_container(ft(b"NukP")), 4);
     }
 
     #[test]
@@ -995,6 +1036,11 @@ mod tests {
         assert!(container_choices(ft(b"Nuk8"))
             .iter()
             .any(|(v, _)| *v == default_container(ft(b"Nuk8"))));
+
+        // ProRes offers only the MOV family.
+        let prores: Vec<i32> = container_choices(ft(b"NukP")).iter().map(|(v, _)| *v).collect();
+        assert_eq!(prores, vec![4, 5, 6]);
+        assert!(prores.contains(&default_container(ft(b"NukP"))));
     }
 }
 

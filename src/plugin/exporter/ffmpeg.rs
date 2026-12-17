@@ -384,6 +384,7 @@ impl FFmpegEncoder {
         
         let is_gif = vcodec_name == "gif";
         let is_webp = vcodec_name.contains("webp");
+        let is_prores = vcodec_name.starts_with("prores");
         // GIF/WebP muxers carry no audio stream in this pipeline.
         let audio_enabled = audio_enabled && !is_gif && !is_webp;
 
@@ -402,6 +403,14 @@ impl FFmpegEncoder {
             &[AV_PIX_FMT_PAL8, AV_PIX_FMT_RGB8, AV_PIX_FMT_BGR8]
         } else if is_webp {
             &[AV_PIX_FMT_BGRA, AV_PIX_FMT_ARGB, AV_PIX_FMT_YUVA420P, AV_PIX_FMT_RGBA]
+        } else if is_prores {
+            // prores_ks accepts only 10-bit 4:2:2 / 4:4:4 (and yuva444p for
+            // 4444). 4444/XQ carry 4:4:4; the 422 family is 4:2:2.
+            if profile >= AV_PROFILE_PRORES_4444 as i32 {
+                &[AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV422P10LE]
+            } else {
+                &[AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE]
+            }
         } else if want_alpha {
             &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P]
         } else if colorspace == 1 || colorspace == 2 {
@@ -807,6 +816,24 @@ impl FFmpegEncoder {
                     (*codec_ctx).stats_in = ptr as *mut std::os::raw::c_char;
                 }
             }
+        }
+
+        if is_prores {
+            // prores_ks reads its own private `profile` option (offset in
+            // ProresContext), not avctx->profile. Values match
+            // AV_PROFILE_PRORES_* (0 proxy .. 5 XQ); default 422 HQ.
+            let prores_profile = if profile >= 0 {
+                profile
+            } else {
+                AV_PROFILE_PRORES_HQ as i32
+            };
+            let opt = CString::new("profile").unwrap();
+            av_opt_set_int(
+                (*codec_ctx).priv_data,
+                opt.as_ptr(),
+                prores_profile as i64,
+                0,
+            );
         }
 
         // Configure profile if it's not default (0 or greater)
@@ -2051,6 +2078,164 @@ mod tests {
         assert!(mapped.iter().all(|v| (0..=13).contains(v)));
         assert_eq!(svt_preset_str(99), "1");
         assert_eq!(svt_preset_str(-1), "1");
+    }
+
+    /// End-to-end ProRes encode with the real FFmpeg libraries. Ignored by
+    /// default because `SKIP_FFMPEG_BUILD=1` links stubs (CI); run locally
+    /// with `cargo test --release -- --ignored prores_export`.
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn prores_export_roundtrip_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_prores_{}.mov", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path,
+                "prores_ks",
+                320,
+                240,
+                30000,
+                1001,
+                1,
+                1,
+                10_000_000,
+                0.0,
+                false,
+                "aac",
+                48000,
+                2,
+                0,
+                0,
+                128_000,
+                33,
+                3, // 422 HQ
+                -1,
+                -1,
+                0,
+                4,
+                0,
+                0,
+                true,
+                true,
+                2,
+                0,
+                4, // QuickTime .mov
+                0.0,
+                "",
+                0,
+                None,
+                false,
+                256,
+                0,
+                0,
+                80.0,
+                false,
+                0,
+            )
+            .expect("ProRes encoder should open");
+
+            let frame: Vec<u8> = (0..320 * 240)
+                .flat_map(|i| {
+                    let v = (i % 251) as u8;
+                    [v, v.wrapping_mul(3), v.wrapping_mul(7), 255]
+                })
+                .collect();
+            for _ in 0..2 {
+                enc.encode_frame(Some((&frame, 320 * 4)), None)
+                    .expect("encode frame");
+            }
+            enc.finish().expect("finish");
+
+            let size = std::fs::metadata(&out).expect("output file exists").len();
+            assert!(size > 1000, "output too small: {size}");
+
+            let c_path = std::ffi::CString::new(path).unwrap();
+            let mut fmt_ctx: *mut AVFormatContext = ptr::null_mut();
+            assert_eq!(avformat_open_input(&mut fmt_ctx, c_path.as_ptr(), ptr::null_mut(), ptr::null_mut()), 0);
+            assert!(!fmt_ctx.is_null());
+            assert!(avformat_find_stream_info(fmt_ctx, ptr::null_mut()) >= 0);
+            assert!((*fmt_ctx).nb_streams >= 1);
+            let stream = *(*fmt_ctx).streams;
+            assert_eq!((*(*stream).codecpar).codec_id, AV_CODEC_ID_PRORES);
+            avformat_close_input(&mut fmt_ctx);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    /// End-to-end GIF encode with the real FFmpeg libraries (PAL8 path).
+    /// Run locally with `cargo test --release -- --ignored gif_export`.
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn gif_export_pal8_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_gif_{}.gif", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path,
+                "gif",
+                64,
+                48,
+                25,
+                1,
+                1,
+                1,
+                0,
+                0.0,
+                false,
+                "aac",
+                48000,
+                2,
+                0,
+                0,
+                128_000,
+                33,
+                -1,
+                -1,
+                -1,
+                0,
+                4,
+                0,
+                0,
+                true,
+                true,
+                2,
+                0,
+                1,
+                0.0,
+                "",
+                0,
+                None,
+                false,
+                16,
+                0,
+                0,
+                80.0,
+                false,
+                0,
+            )
+            .expect("GIF encoder should open");
+
+            let frame: Vec<u8> = (0..64 * 48)
+                .flat_map(|i| {
+                    let v = (i % 200) as u8;
+                    [v, v.wrapping_mul(2), v.wrapping_mul(5), if i % 7 == 0 { 0 } else { 255 }]
+                })
+                .collect();
+            for _ in 0..2 {
+                enc.encode_frame(Some((&frame, 64 * 4)), None)
+                    .expect("encode GIF frame");
+            }
+            enc.finish().expect("finish GIF");
+
+            let bytes = std::fs::read(&out).expect("GIF output exists");
+            assert!(bytes.len() > 100, "GIF output too small: {}", bytes.len());
+            assert!(
+                bytes.starts_with(b"GIF89a") || bytes.starts_with(b"GIF87a"),
+                "not a GIF file: {:?}",
+                &bytes[..6.min(bytes.len())]
+            );
+            let _ = std::fs::remove_file(&out);
+        }
     }
 
     #[test]

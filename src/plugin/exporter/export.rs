@@ -10,6 +10,7 @@ const FOURCC_H264: u32 = u32::from_be_bytes(*b"NukH");
 const FOURCC_HEVC: u32 = u32::from_be_bytes(*b"NukV");
 const FOURCC_GIF: u32 = u32::from_be_bytes(*b"NukG");
 const FOURCC_WEBP: u32 = u32::from_be_bytes(*b"NukW");
+const FOURCC_PRORES: u32 = u32::from_be_bytes(*b"NukP");
 const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
 const MULTIPASS_HARDWARE_PASSES: i32 = 1;
 
@@ -274,6 +275,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 5 // GIF
                             } else if export_rec.fileType == FOURCC_WEBP {
                                 6 // WebP
+                            } else if export_rec.fileType == FOURCC_PRORES {
+                                7 // ProRes
                             } else {
                                 2 // VP8 (fallback)
                             };
@@ -391,6 +394,10 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                     profile = get_int_param(param_suite, pid, 0, b"NukeVP9Profile\0", profile);
                                 } else if codec_choice == 2 { // VP8
                                     gop_size = get_float_param(param_suite, pid, 0, b"NukeVP8KeyFrame\0", gop_size as f64) as i32;
+                                } else if codec_choice == 7 { // ProRes
+                                    // Values match AV_PROFILE_PRORES_*; the
+                                    // encoder default is 422 HQ when unset.
+                                    profile = get_int_param(param_suite, pid, 0, b"NukeProResProfile\0", profile);
                                 }
                             }
                             
@@ -471,6 +478,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                  (4, 4) => &["hevc_qsv"],
                                  (5, _) => &["gif"],
                                  (6, _) => &["libwebp_anim"],
+                                 (7, _) => &["prores_ks"],
                                  _ => &["libaom-av1"],
                              };
 
