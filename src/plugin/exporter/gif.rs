@@ -88,6 +88,18 @@ impl PaletteQuantizer {
         }
     }
 
+    /// Current palette (RGB entries).
+    pub fn palette(&self) -> &[[u8; 3]] {
+        &self.palette
+    }
+
+    /// Replace the palette (e.g. when the next frame needs different colors)
+    /// and reset the per-bin nearest-color cache.
+    pub fn set_palette(&mut self, palette: Vec<[u8; 3]>) {
+        self.palette = palette;
+        self.bin_cache.iter_mut().for_each(|v| *v = -1);
+    }
+
     fn nearest(&mut self, r: i32, g: i32, b: i32) -> usize {
         let qr = r.clamp(0, 255) as usize;
         let qg = g.clamp(0, 255) as usize;
@@ -336,6 +348,21 @@ mod tests {
         let pal = median_cut_palette(&samples, 32);
         assert!(pal.len() <= 32);
         assert!(!pal.is_empty());
+    }
+
+    #[test]
+    fn set_palette_resets_nearest_cache() {
+        let mut q = PaletteQuantizer::new(vec![[0, 0, 0]], 3);
+        // Prime the bin cache with pure red -> black.
+        let mut frame = vec![0u8, 0, 255, 255]; // BGRA red
+        unsafe { q.process_frame(frame.as_mut_ptr(), 1, 1, 4) };
+        assert_eq!(&frame[..4], &[0, 0, 0, 255]);
+        // A new palette must invalidate the cached nearest color.
+        q.set_palette(vec![[255, 0, 0]]);
+        assert_eq!(q.palette(), &[[255, 0, 0]]);
+        let mut frame2 = vec![0u8, 0, 255, 255];
+        unsafe { q.process_frame(frame2.as_mut_ptr(), 1, 1, 4) };
+        assert_eq!(&frame2[..4], &[0, 0, 255, 255]);
     }
 
     #[test]

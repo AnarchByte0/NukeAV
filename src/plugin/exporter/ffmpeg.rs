@@ -818,6 +818,16 @@ impl FFmpegEncoder {
             }
         }
 
+        if is_gif {
+            // The palette may change per frame (built from each frame), so
+            // index-based transdiff would compare indices across different
+            // palettes. Offsetting keeps the encode correct; transparency
+            // still comes from the palette alpha.
+            let opt = CString::new("gifflags").unwrap();
+            let val = CString::new("offsetting").unwrap();
+            av_opt_set((*codec_ctx).priv_data, opt.as_ptr(), val.as_ptr(), 0);
+        }
+
         if is_prores {
             // prores_ks reads its own private `profile` option (offset in
             // ProresContext), not avctx->profile. Values match
@@ -1660,18 +1670,31 @@ impl FFmpegEncoder {
                     return Err("GIF staging buffer too small".into());
                 }
                 let staging = self.gif_staging.as_mut_ptr();
-                if self.gif_quantizer.is_none() {
-                    let mut samples: Vec<[u8; 3]> = Vec::new();
-                    for y in (0..gh).step_by(4) {
-                        for x in (0..gw).step_by(16) {
-                            let px = staging.add(y * stride + x * 4);
-                            if *px.add(3) >= 128 {
-                                samples.push([*px.add(2), *px.add(1), *px]);
-                            }
+                // Rebuild the palette from every frame: a single palette taken
+                // from frame 0 (often a fade/title card) makes the whole GIF
+                // look washed out or gray. Frames whose palette differs from
+                // the first get a local palette from the gif encoder.
+                let step_x = (gw / 64).max(1);
+                let step_y = (gh / 64).max(1);
+                let mut samples: Vec<[u8; 3]> = Vec::new();
+                for y in (0..gh).step_by(step_y) {
+                    for x in (0..gw).step_by(step_x) {
+                        let px = staging.add(y * stride + x * 4);
+                        if *px.add(3) >= 128 {
+                            samples.push([*px.add(2), *px.add(1), *px]);
                         }
                     }
-                    let palette = crate::exporter::gif::median_cut_palette(&samples, self.gif_max_colors);
-                    self.gif_quantizer = Some(crate::exporter::gif::PaletteQuantizer::new(palette, self.gif_dither));
+                }
+                let palette = crate::exporter::gif::median_cut_palette(&samples, self.gif_max_colors);
+                if let Some(q) = self.gif_quantizer.as_mut() {
+                    if q.palette() != palette.as_slice() {
+                        q.set_palette(palette);
+                    }
+                } else {
+                    self.gif_quantizer = Some(crate::exporter::gif::PaletteQuantizer::new(
+                        palette,
+                        self.gif_dither,
+                    ));
                 }
                 if let Some(q) = self.gif_quantizer.as_mut() {
                     q.process_frame(staging, gw, gh, stride);
@@ -2235,6 +2258,86 @@ mod tests {
                 &bytes[..6.min(bytes.len())]
             );
             let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    /// Regression for Issue #4: the palette used to be frozen from the first
+    /// frame, so a gray first frame made every later colorful frame gray.
+    /// Run locally with `cargo test --release -- --ignored gif_palette`.
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn gif_palette_tracks_frame_colors_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_gif_palette_{}.gif", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path, "gif", 32, 32, 25, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
+                128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 1, 0.0, "", 0, None,
+                false, 32, 0, 0, 80.0, false, 0,
+            )
+            .expect("GIF encoder should open");
+
+            let gray: Vec<u8> = [128u8, 128, 128, 255].repeat(32 * 32);
+            let red: Vec<u8> = [0u8, 0, 255, 255].repeat(32 * 32); // BGRA red
+            enc.encode_frame(Some((&gray, 32 * 4)), None).expect("encode gray frame");
+            enc.encode_frame(Some((&red, 32 * 4)), None).expect("encode red frame");
+            enc.finish().expect("finish GIF");
+
+            let bytes = std::fs::read(&out).expect("GIF output exists");
+            let _ = std::fs::remove_file(&out);
+            assert_eq!(&bytes[..6], b"GIF89a");
+
+            // Walk the GIF blocks and inspect the second image's palette.
+            let packed = bytes[10];
+            let mut pos = 13;
+            if packed & 0x80 != 0 {
+                pos += 3 << ((packed & 7) + 1);
+            }
+            let mut image = 0;
+            let mut second_has_local = false;
+            let mut second_has_red = false;
+            while pos < bytes.len() {
+                match bytes[pos] {
+                    // Extension: label + sub-blocks.
+                    0x21 => {
+                        pos += 2;
+                        while pos < bytes.len() && bytes[pos] != 0 {
+                            pos += 1 + bytes[pos] as usize;
+                        }
+                        pos += 1;
+                    }
+                    // Image descriptor: 9 bytes, optional local table, LZW.
+                    0x2C => {
+                        let img_packed = bytes[pos + 9];
+                        pos += 10;
+                        image += 1;
+                        if img_packed & 0x80 != 0 {
+                            let entries = 1usize << ((img_packed & 7) + 1);
+                            if image == 2 {
+                                second_has_local = true;
+                            }
+                            for i in 0..entries {
+                                let (r, g, b) =
+                                    (bytes[pos + i * 3], bytes[pos + i * 3 + 1], bytes[pos + i * 3 + 2]);
+                                if image == 2 && r > 180 && g < 80 && b < 80 {
+                                    second_has_red = true;
+                                }
+                            }
+                            pos += entries * 3;
+                        }
+                        pos += 1; // LZW minimum code size
+                        while pos < bytes.len() && bytes[pos] != 0 {
+                            pos += 1 + bytes[pos] as usize;
+                        }
+                        pos += 1;
+                    }
+                    0x3B => break,
+                    _ => break,
+                }
+            }
+            assert_eq!(image, 2, "expected two image blocks");
+            assert!(second_has_local, "second frame must carry a local palette");
+            assert!(second_has_red, "second frame palette must contain red");
         }
     }
 

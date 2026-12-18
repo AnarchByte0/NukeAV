@@ -50,6 +50,31 @@ pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)
     }
 }
 
+/// Audio codec choices the selected container can actually carry. WebM
+/// only accepts Vorbis/Opus, so offering AAC there made the exporter
+/// silently replace the user's choice with Opus (Issue #4). GIF/WebP
+/// muxers carry no audio in this pipeline.
+pub(crate) fn audio_codec_choices(file_type: u32, container: i32) -> &'static [(i32, &'static str)] {
+    if file_type == u32::from_be_bytes(*b"NukG") || file_type == u32::from_be_bytes(*b"NukW") {
+        &[]
+    } else if container == 7 {
+        &[(1, "Opus")]
+    } else if matches!(container, 4..=6) {
+        // QuickTime: AAC and uncompressed PCM.
+        &[(0, "Advanced Audio Coding (AAC)"), (2, "Uncompressed (PCM)")]
+    } else if matches!(container, 1..=3) {
+        &[(0, "Advanced Audio Coding (AAC)"), (1, "Opus")]
+    } else {
+        // Matroska carries everything the exporter can encode.
+        &[
+            (0, "Advanced Audio Coding (AAC)"),
+            (1, "Opus"),
+            (2, "Uncompressed (PCM)"),
+            (3, "Free Lossless Audio (FLAC)"),
+        ]
+    }
+}
+
 /// Default container value per codec, matching `startup.rs`
 /// `fileTypeDefaultExtension` (AV1=mp4, VP9/VP8=webm). Regular MP4
 /// (faststart) is the AV1 default because post-export XMP injection by
@@ -565,6 +590,8 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     set_hidden(b"NukeWebPQuality\0", !is_webp);
     set_hidden(b"NukeWebPLossless\0", !is_webp);
     set_hidden(b"NukeWebPLoop\0", !is_webp);
+    // GIF/WebP muxers carry no audio in this pipeline.
+    set_hidden(b"NukeAudioCodec\0", is_gif || is_webp);
 
     // Alpha checkbox: only VP9/VP8 with WebM container carries alpha here.
     let container = crate::exporter::query::get_int_param(
@@ -838,13 +865,50 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
         (5, "320 kbps"),
     ]);
 
-    // Audio Codec
-    rebuild_int_dropdown(b"NukeAudioCodec\0", &[
-        (0, "Advanced Audio Coding (AAC)"),
-        (1, "Opus"),
-        (2, "Uncompressed (PCM)"),
-        (3, "Free Lossless Audio (FLAC)"),
-    ]);
+    // Audio Codec: only codecs the selected container can carry. A stored
+    // value outside the list (legacy preset / container switch) is coerced
+    // so the UI always shows what the exporter will actually use.
+    let audio_codec_id = b"NukeAudioCodec\0";
+    let audio_container = crate::exporter::query::get_int_param(
+        param_suite,
+        ex_id,
+        0,
+        b"ADBEVideoContainer\0",
+        default_container(file_type),
+    );
+    let audio_choices = audio_codec_choices(file_type, audio_container);
+    if audio_choices.is_empty() {
+        // GIF/WebP: audio is not muxed; keep the historical items so saved
+        // presets stay interpretable, and hide the control.
+        rebuild_int_dropdown(audio_codec_id, &[
+            (0, "Advanced Audio Coding (AAC)"),
+            (1, "Opus"),
+            (2, "Uncompressed (PCM)"),
+            (3, "Free Lossless Audio (FLAC)"),
+        ]);
+    } else {
+        rebuild_int_dropdown(audio_codec_id, audio_choices);
+        if let Some(get_param_value) = param_suite.GetParamValue {
+            let mut val: exParamValues = core::mem::zeroed();
+            if unsafe { get_param_value(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &mut val) } == 0
+                && !audio_choices
+                    .iter()
+                    .any(|&(v, _)| v == val.value.__bindgen_anon_1.intValue)
+            {
+                let old = val.value.__bindgen_anon_1.intValue;
+                val.value.__bindgen_anon_1.intValue = audio_choices[0].0;
+                if let Some(change_param) = param_suite.ChangeParam {
+                    unsafe { change_param(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &val) };
+                }
+                crate::log_debug!(
+                    "Audio codec {} is not supported by container {}; switched to {}",
+                    old,
+                    audio_container,
+                    audio_choices[0].0
+                );
+            }
+        }
+    }
 
     // GIF Dither
     rebuild_int_dropdown(b"NukeGifDither\0", &[
@@ -1041,6 +1105,23 @@ mod tests {
         let prores: Vec<i32> = container_choices(ft(b"NukP")).iter().map(|(v, _)| *v).collect();
         assert_eq!(prores, vec![4, 5, 6]);
         assert!(prores.contains(&default_container(ft(b"NukP"))));
+    }
+
+    #[test]
+    fn audio_codec_choices_follow_container() {
+        // GIF/WebP carry no audio.
+        assert!(audio_codec_choices(ft(b"NukG"), 1).is_empty());
+        assert!(audio_codec_choices(ft(b"NukW"), 7).is_empty());
+        // WebM: Opus only (AAC used to be silently replaced at export).
+        let webm: Vec<i32> = audio_codec_choices(ft(b"Nuk9"), 7).iter().map(|(v, _)| *v).collect();
+        assert_eq!(webm, vec![1]);
+        // MP4: AAC/Opus; MOV: AAC/PCM; Matroska: everything.
+        let mp4: Vec<i32> = audio_codec_choices(ft(b"NukA"), 1).iter().map(|(v, _)| *v).collect();
+        assert_eq!(mp4, vec![0, 1]);
+        let mov: Vec<i32> = audio_codec_choices(ft(b"NukP"), 4).iter().map(|(v, _)| *v).collect();
+        assert_eq!(mov, vec![0, 2]);
+        let mkv: Vec<i32> = audio_codec_choices(ft(b"NukA"), 0).iter().map(|(v, _)| *v).collect();
+        assert_eq!(mkv, vec![0, 1, 2, 3]);
     }
 }
 

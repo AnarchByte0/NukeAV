@@ -493,9 +493,15 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 container_choice
                             };
 
-                            // WebM only accepts Vorbis/Opus audio.
+                            // WebM only accepts Vorbis/Opus audio. The params UI
+                            // now restricts the list, but a preset can still
+                            // carry an incompatible value: log the override in
+                            // release builds instead of silently changing it.
                             if container_choice == 7 && audio_codec_choice != 1 {
-                                log_debug("WebM container requires Opus audio; overriding selected codec");
+                                crate::log_debug!(
+                                    "WebM container cannot carry audio codec {}; using Opus instead",
+                                    audio_codec_choice
+                                );
                             }
                             let audio_codec = audio_codec_name_for(audio_codec_choice, container_choice);
 
