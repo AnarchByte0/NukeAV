@@ -528,6 +528,49 @@ mod tests {
     }
 
     #[test]
+    fn multi_video_streams_enumerate_as_separate_streams() {
+        unsafe {
+            // 2 video + 2 audio (multi-stream file): stream 0 = V0+A0,
+            // stream 1 = V1+A1, stream 2 ends enumeration. Every video
+            // stream must be reachable through streamIdx (Issue #5).
+            let mut vpars = [std::mem::zeroed::<AVCodecParameters>(),
+                             std::mem::zeroed::<AVCodecParameters>()];
+            let mut v0 = video_stream(&mut vpars[0], AV_CODEC_ID_VP9, 100, 900, 30, 1);
+            let mut v1 = video_stream(&mut vpars[1], AV_CODEC_ID_AV1, 100, 900, 25, 1);
+            let mut apars = [std::mem::zeroed::<AVCodecParameters>(),
+                             std::mem::zeroed::<AVCodecParameters>()];
+            let mut a0 = audio_stream(&mut apars[0]);
+            let mut a1 = audio_stream(&mut apars[1]);
+            let mut streams = [
+                &mut v0 as *mut AVStream,
+                &mut a0 as *mut AVStream,
+                &mut v1 as *mut AVStream,
+                &mut a1 as *mut AVStream,
+            ];
+            let mut input = std::mem::zeroed::<AVFormatContext>();
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+
+            assert_eq!(select_streams(&mut input, 0), (0, 1));
+            assert_eq!(select_streams(&mut input, 1), (2, 3));
+            assert_eq!(select_streams(&mut input, 2), (-1, -1));
+
+            // Two video tracks but a single audio track: the unpaired video
+            // stream pairs with the first (only) audio track.
+            let mut streams = [
+                &mut v0 as *mut AVStream,
+                &mut a0 as *mut AVStream,
+                &mut v1 as *mut AVStream,
+            ];
+            input.nb_streams = streams.len() as u32;
+            input.streams = streams.as_mut_ptr();
+            assert_eq!(select_streams(&mut input, 0), (0, 1));
+            assert_eq!(select_streams(&mut input, 1), (2, 1));
+            assert_eq!(select_streams(&mut input, 2), (-1, -1));
+        }
+    }
+
+    #[test]
     fn audio_only_enumeration_terminates() {
         unsafe {
             let mut apar = std::mem::zeroed::<AVCodecParameters>();
