@@ -1730,6 +1730,9 @@ impl FFmpegEncoder {
             }
 
             (*self.frame).pts = self.video_pts;
+            // Duration in codec time_base units (1 tick = 1 frame at 1/fps).
+            // Required by libwebp_anim/gif encoders to compute per-frame delays.
+            (*self.frame).duration = 1;
             self.video_pts += 1;
 
             self.send_and_drain(self.codec_ctx, self.stream, self.frame, false)?;
@@ -2371,5 +2374,145 @@ mod tests {
             select_gif_pix_fmt(&[AV_PIX_FMT_GRAY8, AV_PIX_FMT_BGR8]),
             AV_PIX_FMT_BGR8
         );
+    }
+
+    /// Sum of GIF Graphic Control Extension delays, in centiseconds.
+    fn gif_gce_delay_cs(bytes: &[u8]) -> u32 {
+        let mut pos = 13;
+        let packed = bytes[10];
+        if packed & 0x80 != 0 {
+            pos += 3 << ((packed & 7) + 1);
+        }
+        let mut total = 0u32;
+        while pos + 1 < bytes.len() {
+            match bytes[pos] {
+                0x21 => {
+                    // Extension introducer: label, then sub-blocks.
+                    let label = bytes[pos + 1];
+                    let mut q = pos + 2;
+                    if label == 0xF9 && q < bytes.len() {
+                        // GCE: block size 4, packed, delay(2 LE), transparent index.
+                        let size = bytes[q] as usize;
+                        if size >= 4 && q + 4 < bytes.len() {
+                            total += bytes[q + 2] as u32 | ((bytes[q + 3] as u32) << 8);
+                        }
+                        q += 1 + size;
+                    }
+                    while q < bytes.len() && bytes[q] != 0 {
+                        q += 1 + bytes[q] as usize;
+                    }
+                    pos = q + 1;
+                }
+                0x2C => {
+                    pos += 9;
+                    let img_packed = bytes[pos];
+                    pos += 1;
+                    if img_packed & 0x80 != 0 {
+                        pos += 3 << ((img_packed & 7) + 1);
+                    }
+                    pos += 1;
+                    while pos < bytes.len() && bytes[pos] != 0 {
+                        pos += 1 + bytes[pos] as usize;
+                    }
+                    pos += 1;
+                }
+                0x3B => break,
+                _ => break,
+            }
+        }
+        total
+    }
+
+    /// Sum of WebP ANMF frame durations, in milliseconds.
+    fn webp_anmf_duration_ms(bytes: &[u8]) -> u32 {
+        assert_eq!(&bytes[0..4], b"RIFF");
+        assert_eq!(&bytes[8..12], b"WEBP");
+        let mut pos = 12usize;
+        let mut total = 0u32;
+        while pos + 8 <= bytes.len() {
+            let fourcc = &bytes[pos..pos + 4];
+            let size = u32::from_le_bytes([bytes[pos + 4], bytes[pos + 5], bytes[pos + 6], bytes[pos + 7]]) as usize;
+            if fourcc == b"ANMF" && size >= 16 {
+                let d = &bytes[pos + 8 + 12..pos + 8 + 15];
+                total += (d[0] as u32) | ((d[1] as u32) << 8) | ((d[2] as u32) << 16);
+            }
+            pos += 8 + size + (size & 1);
+        }
+        total
+    }
+
+    /// Issue #4: 60 frames at 30 fps must produce exactly 200 cs of GIF delays
+    /// (a 10 s clip must not drift to 11.1 s).
+    /// Run locally with `cargo test --release -- --ignored gif_duration`.
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn gif_duration_matches_frame_rate_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_gif_dur_{}.gif", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path, "gif", 32, 32, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
+                128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 5, 0.0, "", 0, None,
+                false, 32, 0, 0, 80.0, false, 0,
+            )
+            .expect("GIF encoder should open");
+
+            let frame: Vec<u8> = (0..32 * 32)
+                .flat_map(|i| {
+                    let v = (i % 200) as u8;
+                    [v, v.wrapping_mul(2), v.wrapping_mul(5), 255]
+                })
+                .collect();
+            for _ in 0..60 {
+                enc.encode_frame(Some((&frame, 32 * 4)), None).expect("encode GIF frame");
+            }
+            enc.finish().expect("finish GIF");
+
+            let bytes = std::fs::read(&out).expect("GIF output exists");
+            let _ = std::fs::remove_file(&out);
+            let total = gif_gce_delay_cs(&bytes);
+            assert!(
+                (198..=202).contains(&total),
+                "GIF delays sum to {total} cs, expected 200 cs (60 frames @ 30 fps)"
+            );
+        }
+    }
+
+    /// Issue #4: 60 frames at 30 fps must produce a 2000 ms animated WebP.
+    /// Run locally with `cargo test --release -- --ignored webp_duration`.
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn webp_duration_matches_frame_rate_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_webp_dur_{}.webp", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path, "libwebp_anim", 32, 32, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
+                128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 6, 0.0, "", 0, None,
+                false, 32, 0, 0, 80.0, false, 0,
+            )
+            .expect("WebP encoder should open");
+
+            for f in 0..60u8 {
+                // Distinct frames: libwebp collapses an all-identical run
+                // into a static image instead of an ANMF animation.
+                let frame: Vec<u8> = (0..32 * 32)
+                    .flat_map(|i| {
+                        let v = ((i as u8).wrapping_add(f.wrapping_mul(17))) % 200;
+                        [v, v.wrapping_mul(2), v.wrapping_mul(5), 255]
+                    })
+                    .collect();
+                enc.encode_frame(Some((&frame, 32 * 4)), None).expect("encode WebP frame");
+            }
+            enc.finish().expect("finish WebP");
+
+            let bytes = std::fs::read(&out).expect("WebP output exists");
+            let _ = std::fs::remove_file(&out);
+            let total = webp_anmf_duration_ms(&bytes);
+            assert!(
+                (1966..=2034).contains(&total),
+                "WebP ANMF durations sum to {total} ms, expected 2000 ms (60 frames @ 30 fps)"
+            );
+        }
     }
 }

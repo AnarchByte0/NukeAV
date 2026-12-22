@@ -265,11 +265,31 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
     if stream_rate.num <= 0 || stream_rate.den <= 0 {
         stream_rate = (*video_stream).r_frame_rate;
     }
-    let fps_num = stream_rate.num as i64;
-    let fps_den = stream_rate.den as i64;
+    let mut fps_num = stream_rate.num as i64;
+    let mut fps_den = stream_rate.den as i64;
+
+    // FFmpeg's webp demuxer (img2dec) often reports 25/1 fps and wrong/missing
+    // duration for animated WebP. Parse RIFF ANMF chunks for exact timing.
+    let webp_anim = webp_anim_timing_from_path(std::path::Path::new(&path_str));
+    let mut used_webp_anim_timing = false;
+    if let Some(anim) = webp_anim
+        && anim.frame_count > 1
+        && anim.total_ms > 0
+    {
+        let (n, d) = fps_rational_from_millis(anim.frame_count as u64, anim.total_ms as u64);
+        fps_num = n as i64;
+        fps_den = d as i64;
+        duration_sec = anim.total_ms as f64 / 1000.0;
+        used_webp_anim_timing = true;
+        crate::log_debug!(
+            "Animated WebP timing override: frames={}, total_ms={}, fps={}/{}",
+            anim.frame_count, anim.total_ms, fps_num, fps_den
+        );
+    }
+
     if fps_den > 0 && fps_num > 0 {
-        file_info.vidScale = stream_rate.num;
-        file_info.vidSampleSize = stream_rate.den;
+        file_info.vidScale = fps_num as i32;
+        file_info.vidSampleSize = fps_den as i32;
         file_info.vidInfo.frameRate = (254016000000_i64 * fps_den) / fps_num;
     } else {
         file_info.vidScale = 24;
@@ -281,13 +301,15 @@ pub unsafe fn handle_get_info8(_std_parms: *mut crate::imStdParms, param1: *mut 
 
     let video_time_base = (*video_stream).time_base;
     let video_duration_ts = (*video_stream).duration;
-    duration_sec = if video_duration_ts > 0 {
-        video_duration_ts as f64 * (video_time_base.num as f64 / video_time_base.den as f64)
-    } else if (*fmt_ctx).duration > 0 {
-        (*fmt_ctx).duration as f64 / AV_TIME_BASE as f64
-    } else {
-        0.0
-    };
+    if !used_webp_anim_timing {
+        duration_sec = if video_duration_ts > 0 {
+            video_duration_ts as f64 * (video_time_base.num as f64 / video_time_base.den as f64)
+        } else if (*fmt_ctx).duration > 0 {
+            (*fmt_ctx).duration as f64 / AV_TIME_BASE as f64
+        } else {
+            0.0
+        };
+    }
 
     if duration_sec > 0.0 {
         let frames = (duration_sec * fps).round().max(0.0) as i64;
@@ -406,6 +428,91 @@ pub unsafe fn handle_get_info9(std_parms: *mut crate::imStdParms, param1: *mut c
     handle_get_info8(std_parms, param1, file_info8 as *mut c_void)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct WebpAnimTiming {
+    frame_count: u32,
+    total_ms: u32,
+}
+
+fn read_u24_le(bytes: &[u8]) -> u32 {
+    (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16)
+}
+
+fn read_u32_le(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+/// Parse animated WebP RIFF container and sum ANMF frame durations (ms).
+/// ANMF payload: frame_x(3) frame_y(3) width-1(3) height-1(3) duration(3) flags(1) + data.
+fn parse_webp_anim_timing(bytes: &[u8]) -> Option<WebpAnimTiming> {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut frame_count: u32 = 0;
+    let mut total_ms: u64 = 0;
+    let mut saw_anim = false;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let chunk_size = read_u32_le(&bytes[pos + 4..pos + 8]) as usize;
+        let data_start = pos + 8;
+        let data_end = data_start.saturating_add(chunk_size).min(bytes.len());
+        if fourcc == b"ANIM" {
+            saw_anim = true;
+        } else if fourcc == b"ANMF" && data_end.saturating_sub(data_start) >= 16 {
+            let dur = read_u24_le(&bytes[data_start + 12..data_start + 15]);
+            frame_count = frame_count.saturating_add(1);
+            total_ms = total_ms.saturating_add(dur as u64);
+        }
+        let padded = chunk_size + (chunk_size & 1);
+        let next = data_start.saturating_add(padded);
+        if next <= pos || next > bytes.len() {
+            if data_end >= bytes.len() { break; }
+            pos = data_end;
+        } else {
+            pos = next;
+        }
+    }
+    if !saw_anim || frame_count == 0 {
+        return None;
+    }
+    Some(WebpAnimTiming { frame_count, total_ms: total_ms.min(u32::MAX as u64) as u32 })
+}
+
+fn webp_anim_timing_from_path(path: &std::path::Path) -> Option<WebpAnimTiming> {
+    let bytes = std::fs::read(path).ok()?;
+    parse_webp_anim_timing(&bytes)
+}
+
+fn fps_rational_from_millis(frame_count: u64, total_ms: u64) -> (i32, i32) {
+    if frame_count == 0 || total_ms == 0 {
+        return (30, 1);
+    }
+    let num = frame_count.saturating_mul(1000);
+    let den = total_ms;
+    let g = gcd_u64(num, den);
+    let mut n = (num / g) as i64;
+    let mut d = (den / g) as i64;
+    if n <= 0 || d <= 0 {
+        return (30, 1);
+    }
+    while n > i32::MAX as i64 || d > i32::MAX as i64 {
+        n = (n + 1) / 2;
+        d = (d + 1) / 2;
+        if d == 0 { return (30, 1); }
+    }
+    (n as i32, d as i32)
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a.max(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -455,5 +562,73 @@ mod tests {
         assert_eq!(fallback_stream_name(true, 0), "Audio Track 1");
         assert_eq!(fallback_stream_name(true, 2), "Audio Track 3");
         assert_eq!(fallback_stream_name(false, 0), "Video");
+    }
+
+    #[test]
+    fn webp_anmf_timing_parser() {
+        // Minimal animated WebP: RIFF....WEBP + VP8X + ANIM + 2x ANMF(33ms, 34ms)
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(b"WEBP");
+        bytes.extend_from_slice(b"VP8X");
+        bytes.extend_from_slice(&10u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 10]);
+        bytes.extend_from_slice(b"ANIM");
+        bytes.extend_from_slice(&6u32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 6]);
+        for (dur_ms, payload_extra) in [(33u32, 4usize), (34u32, 2usize)] {
+            let payload_len = 16 + payload_extra;
+            bytes.extend_from_slice(b"ANMF");
+            bytes.extend_from_slice(&(payload_len as u32).to_le_bytes());
+            bytes.extend_from_slice(&[0, 0, 0]);
+            bytes.extend_from_slice(&[0, 0, 0]);
+            bytes.extend_from_slice(&[9, 0, 0]);
+            bytes.extend_from_slice(&[9, 0, 0]);
+            let d = dur_ms.to_le_bytes();
+            bytes.extend_from_slice(&[d[0], d[1], d[2]]);
+            bytes.push(0);
+            bytes.extend_from_slice(&vec![0u8; payload_extra]);
+            if payload_len % 2 == 1 { bytes.push(0); }
+        }
+        let riff_size = (bytes.len() - 8) as u32;
+        bytes[4..8].copy_from_slice(&riff_size.to_le_bytes());
+
+        let timing = parse_webp_anim_timing(&bytes).expect("should parse");
+        assert_eq!(timing.frame_count, 2);
+        assert_eq!(timing.total_ms, 67);
+        let (n, d) = fps_rational_from_millis(timing.frame_count as u64, timing.total_ms as u64);
+        assert_eq!((n, d), (2000, 67));
+
+        // 60 frames summing to exactly 2000ms (40x33ms + 20x34ms)
+        let mut bytes2: Vec<u8> = Vec::new();
+        bytes2.extend_from_slice(b"RIFF");
+        bytes2.extend_from_slice(&0u32.to_le_bytes());
+        bytes2.extend_from_slice(b"WEBP");
+        bytes2.extend_from_slice(b"ANIM");
+        bytes2.extend_from_slice(&6u32.to_le_bytes());
+        bytes2.extend_from_slice(&[0u8; 6]);
+        for i in 0..60u32 {
+            let dur_ms = if i < 40 { 33u32 } else { 34u32 };
+            bytes2.extend_from_slice(b"ANMF");
+            bytes2.extend_from_slice(&16u32.to_le_bytes());
+            bytes2.extend_from_slice(&[0, 0, 0]);
+            bytes2.extend_from_slice(&[0, 0, 0]);
+            bytes2.extend_from_slice(&[0, 0, 0]);
+            bytes2.extend_from_slice(&[0, 0, 0]);
+            let d = dur_ms.to_le_bytes();
+            bytes2.extend_from_slice(&[d[0], d[1], d[2]]);
+            bytes2.push(0);
+        }
+        let riff_size2 = (bytes2.len() - 8) as u32;
+        bytes2[4..8].copy_from_slice(&riff_size2.to_le_bytes());
+        let timing2 = parse_webp_anim_timing(&bytes2).expect("should parse");
+        assert_eq!(timing2.frame_count, 60);
+        assert_eq!(timing2.total_ms, 2000);
+        let (n2, d2) = fps_rational_from_millis(timing2.frame_count as u64, timing2.total_ms as u64);
+        assert_eq!((n2, d2), (30, 1));
+
+        // Non-WebP input is rejected.
+        assert!(parse_webp_anim_timing(b"RIFF\\0\\0\\0\\0WAVE").is_none());
     }
 }

@@ -610,6 +610,109 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     set_hidden(b"NukeMultipass\0", is_prores);
 }
 
+/// Keep the stored audio codec when the container can carry it, otherwise
+/// fall back to the container's first supported codec.
+fn coerce_audio_codec(choices: &[(i32, &str)], current: i32) -> i32 {
+    if choices.iter().any(|&(v, _)| v == current) {
+        current
+    } else {
+        choices.first().map(|&(v, _)| v).unwrap_or(current)
+    }
+}
+
+unsafe fn rebuild_audio_codec_dropdown(
+    ex_id: csSDK_uint32,
+    file_type: csSDK_uint32,
+    param_suite: &PrSDKExportParamSuite,
+) {
+    use std::os::raw::c_char;
+
+    let audio_codec_id = b"NukeAudioCodec\0";
+    let audio_container = crate::exporter::query::get_int_param(
+        param_suite,
+        ex_id,
+        0,
+        b"ADBEVideoContainer\0",
+        default_container(file_type),
+    );
+    let audio_choices = audio_codec_choices(file_type, audio_container);
+
+    let clear_constrained = |param_id: &[u8]| {
+        if let Some(clear_values) = param_suite.ClearConstrainedValues {
+            clear_values(ex_id, 0, param_id.as_ptr() as *const c_char);
+        }
+    };
+    let add_val = |param_id: &[u8], value: i32, name: &str| {
+        if let Some(add_pair) = param_suite.AddConstrainedValuePair {
+            let mut val_rec: exOneParamValueRec = core::mem::zeroed();
+            val_rec.__bindgen_anon_1.intValue = value;
+            add_pair(
+                ex_id,
+                0,
+                param_id.as_ptr() as *const c_char,
+                &val_rec,
+                crate::leak_utf16(name),
+            );
+        }
+    };
+
+    let choices: &[(i32, &str)] = if audio_choices.is_empty() {
+        &[
+            (0, "Advanced Audio Coding (AAC)"),
+            (1, "Opus"),
+            (2, "Uncompressed (PCM)"),
+            (3, "Free Lossless Audio (FLAC)"),
+        ]
+    } else {
+        audio_choices
+    };
+
+    // Preserve current value across rebuild.
+    let mut val: exParamValues = core::mem::zeroed();
+    let mut got_val = false;
+    if let Some(get_param_value) = param_suite.GetParamValue
+        && unsafe { get_param_value(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &mut val) } == 0
+    {
+        got_val = true;
+    }
+    clear_constrained(audio_codec_id);
+    for &(v, name) in choices {
+        add_val(audio_codec_id, v, name);
+    }
+
+    if !audio_choices.is_empty() {
+        let current = if got_val { unsafe { val.value.__bindgen_anon_1.intValue } } else { audio_choices[0].0 };
+        let coerced = coerce_audio_codec(audio_choices, current);
+        let valid = coerced == current;
+        if got_val {
+            val.value.__bindgen_anon_1.intValue = coerced;
+            if let Some(change_param) = param_suite.ChangeParam {
+                unsafe { change_param(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &val) };
+            }
+        } else if !valid {
+            let mut new_val: exParamValues = core::mem::zeroed();
+            new_val.value.__bindgen_anon_1.intValue = coerced;
+            if let Some(change_param) = param_suite.ChangeParam {
+                unsafe { change_param(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &new_val) };
+            }
+        }
+        if !valid {
+            crate::log_debug!(
+                "Coerced NukeAudioCodec {} -> {} for file_type=0x{:08x} container={}",
+                current,
+                coerced,
+                file_type,
+                audio_container
+            );
+        }
+    } else if got_val {
+        // GIF/WebP: keep stored value as-is.
+        if let Some(change_param) = param_suite.ChangeParam {
+            unsafe { change_param(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &val) };
+        }
+    }
+}
+
 unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_suite: &PrSDKExportParamSuite) {
     use std::os::raw::c_char;
 
@@ -865,50 +968,7 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
         (5, "320 kbps"),
     ]);
 
-    // Audio Codec: only codecs the selected container can carry. A stored
-    // value outside the list (legacy preset / container switch) is coerced
-    // so the UI always shows what the exporter will actually use.
-    let audio_codec_id = b"NukeAudioCodec\0";
-    let audio_container = crate::exporter::query::get_int_param(
-        param_suite,
-        ex_id,
-        0,
-        b"ADBEVideoContainer\0",
-        default_container(file_type),
-    );
-    let audio_choices = audio_codec_choices(file_type, audio_container);
-    if audio_choices.is_empty() {
-        // GIF/WebP: audio is not muxed; keep the historical items so saved
-        // presets stay interpretable, and hide the control.
-        rebuild_int_dropdown(audio_codec_id, &[
-            (0, "Advanced Audio Coding (AAC)"),
-            (1, "Opus"),
-            (2, "Uncompressed (PCM)"),
-            (3, "Free Lossless Audio (FLAC)"),
-        ]);
-    } else {
-        rebuild_int_dropdown(audio_codec_id, audio_choices);
-        if let Some(get_param_value) = param_suite.GetParamValue {
-            let mut val: exParamValues = core::mem::zeroed();
-            if unsafe { get_param_value(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &mut val) } == 0
-                && !audio_choices
-                    .iter()
-                    .any(|&(v, _)| v == val.value.__bindgen_anon_1.intValue)
-            {
-                let old = val.value.__bindgen_anon_1.intValue;
-                val.value.__bindgen_anon_1.intValue = audio_choices[0].0;
-                if let Some(change_param) = param_suite.ChangeParam {
-                    unsafe { change_param(ex_id, 0, audio_codec_id.as_ptr() as *const c_char, &val) };
-                }
-                crate::log_debug!(
-                    "Audio codec {} is not supported by container {}; switched to {}",
-                    old,
-                    audio_container,
-                    audio_choices[0].0
-                );
-            }
-        }
-    }
+    rebuild_audio_codec_dropdown(ex_id, file_type, param_suite);
 
     // GIF Dither
     rebuild_int_dropdown(b"NukeGifDither\0", &[
@@ -1051,6 +1111,9 @@ pub unsafe fn handle_validate_param_changed(_std_parms: *mut exportStdParms, par
                         
                         if err == 0 && !param_suite_ptr.is_null() {
                             let param_suite = &*(param_suite_ptr as *const PrSDKExportParamSuite);
+                            // Rebuild audio codec dropdown when container changes (e.g. WebM -> MKV/MP4)
+                            // so the UI immediately shows codecs valid for the selected container.
+                            rebuild_audio_codec_dropdown(rec.exporterPluginID, rec.fileType, param_suite);
                             update_param_visibility(rec.exporterPluginID, rec.fileType, param_suite);
                             if let Some(release_suite) = basic_suite.ReleaseSuite {
                                 release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
@@ -1122,6 +1185,25 @@ mod tests {
         assert_eq!(mov, vec![0, 2]);
         let mkv: Vec<i32> = audio_codec_choices(ft(b"NukA"), 0).iter().map(|(v, _)| *v).collect();
         assert_eq!(mkv, vec![0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn audio_codec_switch_coerces_only_when_invalid() {
+        let mkv = audio_codec_choices(ft(b"Nuk9"), 0); // AAC, Opus, PCM, FLAC
+        assert_eq!(coerce_audio_codec(mkv, 1), 1, "Opus is valid in MKV");
+        assert_eq!(coerce_audio_codec(mkv, 0), 0, "AAC is valid in MKV");
+
+        let webm = audio_codec_choices(ft(b"Nuk9"), 7);
+        assert_eq!(webm, &[(1, "Opus")]);
+        // Switching WebM -> MKV keeps Opus (still valid)...
+        assert_eq!(coerce_audio_codec(mkv, coerce_audio_codec(webm, 1)), 1);
+        // ...but a value the container cannot carry falls back to its first.
+        assert_eq!(coerce_audio_codec(webm, 0), 1);
+        assert_eq!(coerce_audio_codec(&[], 2), 2);
+
+        let mp4 = audio_codec_choices(ft(b"NukA"), 1);
+        assert_eq!(coerce_audio_codec(mp4, 3), mp4[0].0, "FLAC is not valid in MP4");
+        assert_eq!(coerce_audio_codec(mp4, 1), 1, "Opus is valid in MP4");
     }
 }
 
