@@ -12,12 +12,15 @@ The comparison columns below reflect the public product pages of
 
 | Capability | NukeAV | AfterCodecs / Influx | Status |
 | :--- | :--- | :--- | :--- |
-| ProRes export (422 LT/HQ, 4444, XQ) | Yes (`prores_ks`, 6 profiles, MOV) | AfterCodecs: yes (8 profiles) | Done (needs Premiere verification) |
+| ProRes export (422 LT/HQ, 4444, XQ) | Yes (`prores_ks`, 6 profiles, MOV, shipped in `v5.1.3+`) | AfterCodecs: yes (8 profiles) | Done (4444 alpha planned) |
 | HAP export (HAP, HAP Q, alpha) | Import only | AfterCodecs: yes (4 codecs) | Planned |
-| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB | No (4:2:0 only) | AfterCodecs: yes | Planned |
+| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB & CRF 0 lossless | No (4:2:0 only) | AfterCodecs: yes | Planned (`v5.2.0` target) |
+| Audio-only export (`.flac` / `.opus` / `.ogg`) | Import only | AfterCodecs: yes | Planned (`v5.2.0` target) |
+| Odd resolution guard (`4:2:0`) | No | Handled | Planned (`v5.2.0` target) |
 | Multi-render markers (batch export per marker) | No | AfterCodecs: yes | Researching |
 | Export each audio track as its own file | No | AfterCodecs: yes | Researching |
 | macOS signing / notarization | Manual `xattr` de-quarantine | Commercial signed builds | Help wanted |
+| Linux / Wine support | Via [PremiereNux](https://github.com/BuggingDev/PremiereNux) (`v5.1.4` pinned) | Windows / macOS only | Done (community integration) |
 | Commercial support | Community (GitHub) | Paid support | Ongoing |
 
 Where NukeAV is already ahead: it is free and open source (GPLv3),
@@ -29,7 +32,7 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
 
 ### P1 - Codec parity (highest user value)
 
-#### 1. ProRes export - implemented (unreleased)
+#### 1. ProRes export - Done (released in `v5.1.3+`)
 - **Why:** the most requested delivery codec for editing/archival; AfterCodecs
   sells this exact feature (including on Windows).
 - **What was done:** `prores_ks` enabled in `build.rs` (verified
@@ -40,9 +43,15 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
   container validation.
 - **Remaining:** Premiere-side verification with real footage, and 4444
   alpha (`yuva444p10le`, currently rejected explicitly).
-- **Verified locally:** ignored integration test
+- **Verified:** ignored integration test
   `prores_export_roundtrip_with_real_ffmpeg` encodes two frames and probes
   the MOV (`codec_id == AV_CODEC_ID_PRORES`).
+
+#### 2. `v5.2.0` quick wins (zero new dependencies)
+- **4:4:4 + `CRF 0` lossless:** support lossless / 4:4:4 mode for H.264, HEVC, and AV1 software encoders.
+- **Odd resolution guard (`4:2:0`):** clearly warn or round/validate odd width/height before opening `4:2:0` encoders.
+- **Audio-only export (`.flac` / `.opus` / `.ogg`):** expose a dedicated audio-only export path using the already bundled FFmpeg encoders.
+- **Effort:** S-M
 
 #### 2. HAP export
 - **Why:** HAP is the standard for fast playback of high-resolution
@@ -97,11 +106,13 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
   warnings on a clean machine.
 - **Effort:** S-M (mostly CI/secrets)
 
-#### 7. Project maturity
-- Keep a regular release cadence with green CI on Windows and macOS.
-- Issue templates that ask for `NukeAV_debug.log` + `ffprobe` output (the
-  release-visible diagnostics added in the 5.1.x line make reports actionable).
+#### 7. Project maturity & ecosystem
+- Keep a regular release cadence with green CI on Windows and macOS (all reported bugs in Issues #2–#5 resolved as of `v5.1.4`).
+- Never overwrite or delete the `v5.1.4` release asset — it is SHA-256-pinned by [PremiereNux](https://github.com/BuggingDev/PremiereNux) (`PR #8` pending to add opt-in `--latest`).
+- Optional CI/DX improvements: run real-FFmpeg smoke tests in `.github/workflows/rust.yml` before release publish, and add a local `scripts/preflight.ps1`.
+- Issue templates that ask for `NukeAV_debug.log` + `ffprobe` output (the release-visible diagnostics added in the 5.1.x line make reports actionable).
 - Growing test coverage for every fixed bug (no fix without a regression test).
+- Distribution & discoverability: `krzemienski/awesome-video` PR open; revisit `rust-unofficial/awesome-rust` once past 50 stars or 2,000 downloads.
 - Sponsorship (Ko-fi / BMC) funds codec, CI and hardware testing time.
 
 ## Non-goals
