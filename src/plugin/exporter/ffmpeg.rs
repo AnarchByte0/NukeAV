@@ -263,7 +263,7 @@ pub(crate) fn stem_track_path(base_path: &str, track_1based: usize) -> String {
 /// stems, 6ch -> 3 stereo stems); 2ch splits into mono L/R stems.
 pub(crate) fn split_audio_into_stem_tracks(channels: &[Vec<f32>]) -> Vec<Vec<Vec<f32>>> {
     if channels.len() >= 4 && channels.len().is_multiple_of(2) {
-        channels.chunks_exact(2).map(|pair| pair.to_vec()).collect()
+        channels.as_chunks::<2>().0.iter().map(|pair| pair.to_vec()).collect()
     } else {
         channels.iter().map(|ch| vec![ch.clone()]).collect()
     }
