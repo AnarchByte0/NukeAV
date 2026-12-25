@@ -17,8 +17,10 @@ pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)
             (11, "Opus Audio (.opus)"),
             (12, "Ogg Opus (.ogg)"),
         ]
-    } else if file_type == u32::from_be_bytes(*b"NukP") {
-        // ProRes is a QuickTime codec: MOV family only.
+    } else if file_type == u32::from_be_bytes(*b"NukP")
+        || file_type == u32::from_be_bytes(*b"NukQ")
+    {
+        // ProRes and HAP are QuickTime codecs: MOV family only.
         &[
             (4, "QuickTime (.mov)"),
             (5, "Hybrid MOV (.mov)"),
@@ -98,7 +100,9 @@ pub(crate) fn audio_codec_choices(file_type: u32, container: i32) -> &'static [(
 pub(crate) fn default_container(file_type: u32) -> i32 {
     if file_type == u32::from_be_bytes(*b"NukS") {
         10 // FLAC .flac
-    } else if file_type == u32::from_be_bytes(*b"NukP") {
+    } else if file_type == u32::from_be_bytes(*b"NukP")
+        || file_type == u32::from_be_bytes(*b"NukQ")
+    {
         4 // QuickTime .mov
     } else if file_type == u32::from_be_bytes(*b"Nuk8") || file_type == u32::from_be_bytes(*b"Nuk9") {
         7
@@ -238,6 +242,8 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown(ADBEBasicVideoGroup, chroma_id, "Chroma Subsampling", 0);
                             builder.add_dropdown_item(chroma_id, 0, "4:2:0 (Standard)");
                             builder.add_dropdown_item(chroma_id, 1, "4:4:4 (Full Chroma)");
+                            builder.add_dropdown_item(chroma_id, 2, "4:2:2 (Broadcast)");
+                            builder.add_dropdown_item(chroma_id, 3, "RGB (x264 Full RGB)");
 
                             // Custom FFmpeg flags (hidden)
                             builder.add_string_param(ADBEBasicVideoGroup, b"NukeCustomFFmpegFlags\0", "Custom FFmpeg Flags", "");
@@ -275,6 +281,14 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             builder.add_dropdown_item(audio_codec_id, 1, "Opus");
                             builder.add_dropdown_item(audio_codec_id, 2, "Uncompressed (PCM)");
                             builder.add_dropdown_item(audio_codec_id, 3, "Free Lossless Audio (FLAC)");
+
+                            // Export multi-channel audio as separate stem files alongside output
+                            builder.add_bool_param(
+                                ADBEBasicAudioGroup,
+                                b"NukeSplitAudioTracks\0",
+                                "Export Each Audio Track as Separate File",
+                                false,
+                            );
                             
                             // 3. OBS-like Encoder Settings Group
                             let encoder_settings_group = b"NukeBitrateGroup\0";
@@ -430,6 +444,13 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                                 builder.add_dropdown_item(b"NukeProResProfile\0", 3, "422 HQ");
                                 builder.add_dropdown_item(b"NukeProResProfile\0", 4, "4444");
                                 builder.add_dropdown_item(b"NukeProResProfile\0", 5, "4444 XQ");
+                             } else if file_type == u32::from_be_bytes(*b"NukQ") {
+                                let codec_group = b"NukeHapEncodingGroup\0";
+                                builder.add_group(ADBEVideoTabGroup, codec_group, "Encoding Settings");
+                                builder.add_dropdown(codec_group, b"NukeHapFormat\0", "HAP Format", 0);
+                                builder.add_dropdown_item(b"NukeHapFormat\0", 0, "HAP (DXT1)");
+                                builder.add_dropdown_item(b"NukeHapFormat\0", 1, "HAP Alpha (DXT5)");
+                                builder.add_dropdown_item(b"NukeHapFormat\0", 2, "HAP Q (DXT5 YCoCg)");
                              }
                             
                             // 4. Multiplexer Settings
@@ -516,6 +537,7 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
                         set_name(ADBEAudioNumChannels, "Channels");
                         set_name(ADBEAudioBitrate, "Audio Bitrate");
                         set_name(b"NukeAudioCodec\0", "Audio Codec");
+                        set_name(b"NukeSplitAudioTracks\0", "Export Each Audio Track as Separate File");
                         
                         set_name(b"NukeBitrateGroup\0", "Encoder Settings");
                         set_name(ADBEVideoBitrateEncoding, "Rate Control");
@@ -563,6 +585,9 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
                         } else if file_type == u32::from_be_bytes(*b"NukP") {
                             set_name(b"NukeProResEncodingGroup\0", "Encoding Settings");
                             set_name(b"NukeProResProfile\0", "Profile");
+                        } else if file_type == u32::from_be_bytes(*b"NukQ") {
+                            set_name(b"NukeHapEncodingGroup\0", "Encoding Settings");
+                            set_name(b"NukeHapFormat\0", "HAP Format");
                         }
                         
                         if let Some(release_suite) = basic_suite.ReleaseSuite {
@@ -618,8 +643,9 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     set_hidden(b"NukeWebPLoop\0", !is_webp);
     // GIF/WebP muxers carry no audio in this pipeline.
     set_hidden(b"NukeAudioCodec\0", is_gif || is_webp);
+    set_hidden(b"NukeSplitAudioTracks\0", is_gif || is_webp);
 
-    // Alpha checkbox: only VP9/VP8 with WebM container carries alpha here.
+    // Alpha checkbox: VP9/VP8 WebM, ProRes 4444, and HAP Alpha.
     let container = crate::exporter::query::get_int_param(
         param_suite,
         ex_id,
@@ -629,11 +655,15 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     );
     let is_vp8_or_vp9 = file_type == u32::from_be_bytes(*b"Nuk8")
         || file_type == u32::from_be_bytes(*b"Nuk9");
-    set_hidden(b"NukeIncludeAlpha\0", !(is_vp8_or_vp9 && container == 7));
-
-    // ProRes is intra-only constant quality: no 2-pass statistics.
     let is_prores = file_type == u32::from_be_bytes(*b"NukP");
-    set_hidden(b"NukeMultipass\0", is_prores);
+    let is_hap = file_type == u32::from_be_bytes(*b"NukQ");
+    set_hidden(
+        b"NukeIncludeAlpha\0",
+        !((is_vp8_or_vp9 && container == 7) || is_prores || is_hap),
+    );
+
+    // ProRes/HAP are intra-only constant quality: no 2-pass statistics.
+    set_hidden(b"NukeMultipass\0", is_prores || is_hap);
 
     // Chroma subsampling (4:2:0 / 4:4:4): H.264, HEVC, and AV1 only.
     let supports_chroma = file_type == u32::from_be_bytes(*b"NukH")
@@ -1006,6 +1036,8 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
     rebuild_int_dropdown(b"NukeChromaSubsampling\0", &[
         (0, "4:2:0 (Standard)"),
         (1, "4:4:4 (Full Chroma)"),
+        (2, "4:2:2 (Broadcast)"),
+        (3, "RGB (x264 Full RGB)"),
     ]);
 
     // Audio Rate Per Second
@@ -1152,6 +1184,12 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
             (4, "4444"),
             (5, "4444 XQ"),
         ]);
+    } else if file_type == u32::from_be_bytes(*b"NukQ") {
+        rebuild_int_dropdown(b"NukeHapFormat\0", &[
+            (0, "HAP (DXT1)"),
+            (1, "HAP Alpha (DXT5)"),
+            (2, "HAP Q (DXT5 YCoCg)"),
+        ]);
     }
 }
 
@@ -1290,6 +1328,16 @@ mod tests {
             audio_codec_choices(nuk_s, 12).iter().map(|(v, _)| *v).collect::<Vec<_>>(),
             vec![1]
         );
+    }
+
+    #[test]
+    fn hap_container_and_audio_codec_choices() {
+        let nuk_q = ft(b"NukQ");
+        assert_eq!(default_container(nuk_q), 4);
+        let containers: Vec<i32> = container_choices(nuk_q).iter().map(|(v, _)| *v).collect();
+        assert_eq!(containers, vec![4, 5, 6]);
+        let mov_audio: Vec<i32> = audio_codec_choices(nuk_q, 4).iter().map(|(v, _)| *v).collect();
+        assert_eq!(mov_audio, vec![0, 2]);
     }
 }
 

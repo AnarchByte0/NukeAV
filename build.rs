@@ -274,7 +274,7 @@ fn hack_portfile(vcpkg_dir: &Path, target_os: &str) {
     };
 
     let minimal_flags = format!(
-        "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,libvpx-vp9,libvpx,av1_cuvid,av1_qsv,h264,hevc,ffv1,utvideo,magicyuv,huffyuv,prores,dnxhd,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,theora,mjpeg,webp,apng,hap,bink,rv10,rv20,rv30,rv40,hqx,hq_hqa,cfhd,aac,opus,ac3,eac3,dca,truehd,mp3,mp2,flac,vorbis,alac,wmav2,wmapro,binkaudio_dct,binkaudio_rdft,cook,ra_144,ra_288,sipr,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32le,pcm_u8{} --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,libsvtav1,av1_nvenc,av1_amf,av1_qsv{},aac,opus,pcm_s16le,flac,libx264,libx265,libwebp_anim,libwebp,gif,prores_ks,hap,hap_q,hap_alpha --enable-libsvtav1 --enable-libx264 --enable-libx265 --enable-libwebp --enable-parser=vp8,vp9,av1,h264,hevc,mpegvideo,mpeg4video,vc1,aac,opus,ac3,dca,mlp,mpegaudio,flac,vorbis --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg,flv,mpegts,mpegps,avi,asf,flac,mp3,ac3,dts,webp,apng,bink,rm --enable-muxer=webm,matroska,mp4,mov,ipod,null,3gp,gif,webp,flac,ogg,opus --enable-bsf=vp9_superframe,extract_extradata,aac_adtstoasc,av1_metadata,av1_frame_merge --enable-protocol=file",
+        "--disable-everything --enable-decoder=vp8,vp9,av1,libdav1d,libaom_av1,libvpx-vp9,libvpx,av1_cuvid,av1_qsv,h264,hevc,ffv1,utvideo,magicyuv,huffyuv,prores,dnxhd,mpeg1video,mpeg2video,mpeg4,vc1,wmv3,theora,mjpeg,webp,apng,hap,bink,rv10,rv20,rv30,rv40,hqx,hq_hqa,cfhd,aac,opus,ac3,eac3,dca,truehd,mp3,mp2,flac,vorbis,alac,wmav2,wmapro,binkaudio_dct,binkaudio_rdft,cook,ra_144,ra_288,sipr,pcm_s16le,pcm_s24le,pcm_f32le,pcm_s16be,pcm_s24be,pcm_s32le,pcm_u8{} --enable-encoder=libvpx_vp8,libvpx_vp9,libaom_av1,libsvtav1,av1_nvenc,av1_amf,av1_qsv{},aac,opus,pcm_s16le,flac,libx264,libx264rgb,libx265,libwebp_anim,libwebp,gif,prores_ks,hap --enable-libsvtav1 --enable-libx264 --enable-libx265 --enable-libwebp --enable-libsnappy --enable-parser=vp8,vp9,av1,h264,hevc,mpegvideo,mpeg4video,vc1,aac,opus,ac3,dca,mlp,mpegaudio,flac,vorbis --enable-demuxer=matroska,webm,mov,mp4,m4a,3gp,3g2,mj2,ogg,flv,mpegts,mpegps,avi,asf,flac,mp3,ac3,dts,webp,apng,bink,rm --enable-muxer=webm,matroska,mp4,mov,ipod,null,3gp,gif,webp,flac,ogg,opus --enable-bsf=vp9_superframe,extract_extradata,aac_adtstoasc,av1_metadata,av1_frame_merge --enable-protocol=file",
         hwaccel_flags, platform_encoders
     );
     
@@ -713,15 +713,15 @@ fn main() {
     };
 
     let ffmpeg_features = if target_os == "windows" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp,nvcodec,amf,qsv]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp,snappy,nvcodec,amf,qsv]"
     } else if target_os == "macos" {
         // NOTE: vcpkg ffmpeg port has no `zstd`/`videotoolbox` features;
         // VideoToolbox is enabled by the port itself on macOS.
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp,snappy]"
     } else if target_os == "linux" {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp,vaapi,vdpau]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp,snappy,vaapi,vdpau]"
     } else {
-        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp]"
+        "ffmpeg[core,avcodec,avformat,swscale,swresample,vpx,dav1d,aom,svt-av1,x264,x265,gpl,webp,snappy]"
     };
 
     let skip_ffmpeg_build = env_flag("SKIP_FFMPEG_BUILD");

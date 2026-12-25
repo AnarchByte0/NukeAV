@@ -12,14 +12,14 @@ The comparison columns below reflect the public product pages of
 
 | Capability | NukeAV | AfterCodecs / Influx | Status |
 | :--- | :--- | :--- | :--- |
-| ProRes export (422 LT/HQ, 4444, XQ) | Yes (`prores_ks`, 6 profiles, MOV, shipped in `v5.1.3+`) | AfterCodecs: yes (8 profiles) | Done (4444 alpha planned) |
-| HAP export (HAP, HAP Q, alpha) | Import only | AfterCodecs: yes (4 codecs) | Planned |
-| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB & CRF 0 lossless | 4:4:4 + CRF 0 lossless (`libx264`/`libx265`/`libaom-av1`, `v5.2.0`) | AfterCodecs: yes | Done (4:2:2 / RGB planned) |
+| ProRes export (422 LT/HQ, 4444, XQ, alpha) | Yes (`prores_ks`, 6 profiles + 4444 alpha, MOV, `v5.3.0`) | AfterCodecs: yes (8 profiles) | Done |
+| HAP export (HAP, HAP Q, alpha) | Yes (`hap` + `libsnappy`, HAP/Alpha/Q, MOV, `v5.3.0`) | AfterCodecs: yes (4 codecs) | Done |
+| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB & CRF 0 lossless | Yes (`libx264`/`libx264rgb`/`libx265`/`libaom-av1`, `v5.3.0`) | AfterCodecs: yes | Done |
 | Audio-only export (`.flac` / `.opus` / `.ogg`) | Yes (`NukS`, `v5.2.0`) | AfterCodecs: yes | Done |
-| Odd resolution guard (`4:2:0`) | Yes (validation + encoder guard, `v5.2.0`) | Handled | Done |
-| Multi-render markers (batch export per marker) | No | AfterCodecs: yes | Researching |
-| Export each audio track as its own file | No | AfterCodecs: yes | Researching |
-| macOS signing / notarization | Manual `xattr` de-quarantine | Commercial signed builds | Help wanted |
+| Odd resolution guard (`4:2:0` & `4:2:2`) | Yes (validation + encoder guard, `v5.2.0` / `v5.3.0`) | Handled | Done |
+| Multi-render markers (batch export per marker) | No (Premiere 26.0 `PrSDKExport.h` has no `MultiRender` selector) | AfterCodecs: yes | Researching (needs separate CEP/UXP panel) |
+| Export each audio track as its own file | Yes (`NukeSplitAudioTracks`, FLAC stems, `v5.3.0`) | AfterCodecs: yes | Done |
+| macOS signing / notarization | Conditional CI wired (`v5.3.0`; needs Apple Developer ID secrets) | Commercial signed builds | Ready (secrets needed) |
 | Linux / Wine support | Via [PremiereNux](https://github.com/BuggingDev/PremiereNux) (`v5.1.4` pinned) | Windows / macOS only | Done (community integration) |
 | Commercial support | Community (GitHub) | Paid support | Ongoing |
 
@@ -53,29 +53,11 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
 - **Audio-only export (`.flac` / `.opus` / `.ogg`):** added dedicated `Audio Only (Nuke)` (`NukS`) exporter.
 - **Issue templates & CI smoke tests:** added `.github/ISSUE_TEMPLATE/` and real-FFmpeg ignored smoke tests in `rust.yml`.
 
-#### 2. HAP export
-- **Why:** HAP is the standard for fast playback of high-resolution
-  intermediate footage; we already import it.
-- **Scope:** the `hap` encoder is a single FFmpeg encoder whose `format`
-  option selects HAP / HAP alpha / HAP Q; enable it plus the vcpkg
-  `snappy` feature, then add a `NukP`-style MOV exporter variant.
-- **Acceptance criteria:** exported HAP/HAP Q/HAP alpha files round-trip
-  through NukeAV's own importer and play in Premiere.
-- **Notes:** verified from the FFmpeg 9.1 sources that
-  `hap_encoder_deps="libsnappy"` and the current vcpkg build passes
-  `--disable-libsnappy`, so the encoder is compiled out today.
-- **Effort:** M
+#### 2. HAP export - Done (`v5.3.0`)
+- Enabled `snappy` in `build.rs` vcpkg features and `--enable-libsnappy`, added `HAP (Nuke)` (`NukQ`) MOV exporter with `HAP (DXT1)`, `HAP Alpha (DXT5)`, and `HAP Q (DXT5 YCoCg)` formats, plus real-FFmpeg round-trip smoke tests in CI.
 
-#### 3. 4:2:2 / 4:4:4 chroma (and x264 RGB)
-- **Why:** needed for compositing, keying, UV/alpha passes and broadcast.
-- **Scope:** add a chroma-subsampling choice for H.264/H.265, extend
-  `sws_getContext` target formats (`yuv422p(10le)`, `yuv444p(10le)`), update
-  profile guards (VP9 already refuses 4:2:0-incompatible profiles) and
-  hardware-encoder fallbacks (most HW encoders are 4:2:0 only).
-- **Acceptance criteria:** x264 High 4:2:2 / 4:4:4 and x265 Main 4:2:2 / 4:4:4
-  outputs decode cleanly; selecting 4:2:2 with an HW encoder falls back to
-  software or reports a clear error.
-- **Effort:** M-L
+#### 3. 4:2:2 / 4:4:4 chroma & x264 RGB - Done (`v5.3.0`)
+- Added `4:2:2 (Broadcast)` and `RGB (x264 Full RGB)` (`libx264rgb`) to `NukeChromaSubsampling`, extended `validate_dimensions_for_420` and `FFmpegEncoder::new` guards (`4:2:0` even W&H, `4:2:2` even W), plus real-FFmpeg CI smoke tests.
 
 ### P2 - Workflow features
 
@@ -88,23 +70,13 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
   from the marker comments; documented in the README.
 - **Effort:** L (research-heavy)
 
-#### 5. Per-track audio export
-- **Why:** OBS-style multi-track recordings and stem delivery.
-- **Scope:** determine whether the host requests separate audio files or the
-  exporter must create multiple audio streams; implement and document.
-- **Acceptance criteria:** a 3-track source yields 3 audio files (or streams)
-  matching the source tracks.
-- **Effort:** M-L
+#### 5. Per-track audio export - Done (`v5.3.0`)
+- Added `NukeSplitAudioTracks` ("Export Each Audio Track as Separate File") writing per-track lossless FLAC stems (`_track1.flac`, `_track2.flac`, ...) alongside the primary output, verified with a real-FFmpeg CI smoke test.
 
 ### P3 - Compatibility and trust
 
-#### 6. macOS signing and notarization
-- **Why:** users currently have to run `xattr -rd com.apple.quarantine`.
-- **Scope:** Developer ID signing + notarization in the release workflow
-  (requires an Apple certificate in CI secrets).
-- **Acceptance criteria:** the macOS bundle installs without Gatekeeper
-  warnings on a clean machine.
-- **Effort:** S-M (mostly CI/secrets)
+#### 6. macOS signing and notarization - CI ready (`v5.3.0`)
+- `.github/workflows/rust.yml` (`package-macos`) now performs Developer ID signing (`--options runtime --timestamp`) and `notarytool` + `stapler` notarization automatically when `MACOS_CERT_P12`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY` (and optional `APPLE_ID`, `APPLE_TEAM_ID`, `APPLE_APP_PASSWORD`) secrets are configured, falling back cleanly to ad-hoc signing otherwise.
 
 #### 7. Project maturity & ecosystem
 - Keep a regular release cadence with green CI on Windows and macOS (all reported bugs in Issues #2–#5 resolved as of `v5.1.4`).

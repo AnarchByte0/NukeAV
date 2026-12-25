@@ -63,6 +63,12 @@ pub unsafe fn handle_startup(param1: *mut c_void) -> prMALError {
             crate::str_to_utf16("Audio Only (Nuke)", core::ptr::addr_of_mut!(info.fileTypeName) as *mut prUTF16Char, 256);
             crate::str_to_utf16("flac", core::ptr::addr_of_mut!(info.fileTypeDefaultExtension) as *mut prUTF16Char, 256);
 
+        } else if info.exportReqIndex == 9 {
+            info.fileType = u32::from_be_bytes(*b"NukQ");
+            info.classID = class_id;
+            crate::str_to_utf16("HAP (Nuke)", core::ptr::addr_of_mut!(info.fileTypeName) as *mut prUTF16Char, 256);
+            crate::str_to_utf16("mov", core::ptr::addr_of_mut!(info.fileTypeDefaultExtension) as *mut prUTF16Char, 256);
+
         } else {
             return crate::PrExportReturnValue_exportReturn_IterateExporterDone as prMALError;
         }
@@ -80,7 +86,7 @@ pub unsafe fn handle_startup(param1: *mut c_void) -> prMALError {
         info.isCacheable = 1;
         info.canConformToMatchParams = 1;
         
-        if info.exportReqIndex < 8 {
+        if info.exportReqIndex < 9 {
             return crate::PrExportReturnValue_exportReturn_IterateExporter as prMALError;
         } else {
             return malNoError as prMALError;

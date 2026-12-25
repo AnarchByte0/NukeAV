@@ -209,6 +209,8 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
             "VP8"
         } else if file_type == u32::from_be_bytes(*b"NukP") {
             "ProRes"
+        } else if file_type == u32::from_be_bytes(*b"NukQ") {
+            "HAP"
         } else if file_type == u32::from_be_bytes(*b"NukH") {
             "H.264"
         } else if file_type == u32::from_be_bytes(*b"NukV") {
@@ -243,7 +245,9 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
             || rec.fileType == u32::from_be_bytes(*b"Nuk9")
         {
             7 // webm
-        } else if rec.fileType == u32::from_be_bytes(*b"NukP") {
+        } else if rec.fileType == u32::from_be_bytes(*b"NukP")
+            || rec.fileType == u32::from_be_bytes(*b"NukQ")
+        {
             4 // mov
         } else if rec.fileType == u32::from_be_bytes(*b"NukS") {
             10 // flac
@@ -421,11 +425,16 @@ pub(crate) fn validate_codec_container(
         }
     } else if file_type == nuk_p {
         // ProRes is a QuickTime codec: the MOV family only.
+        // 4444 alpha (colorspace 3) is supported via yuva444p10le.
         if !is_mov {
             return Some(OutputSettingsError::IncompatibleVideoCodec);
         }
-        // 4444 alpha is not implemented in this pipeline yet.
-        if colorspace == 3 {
+    } else if file_type == u32::from_be_bytes(*b"NukQ") {
+        // HAP is a QuickTime codec (MOV family only), 8-bit RGBA/RGB0.
+        if !is_mov {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+        if colorspace == 1 || colorspace == 2 {
             return Some(OutputSettingsError::InvalidPixelFormat);
         }
     } else if file_type == u32::from_be_bytes(*b"NukG")
@@ -449,34 +458,31 @@ pub(crate) fn validate_codec_container(
     None
 }
 
-/// Whether the selected exporter/chroma/colorspace requires even width and
-/// height (4:2:0 subsampling cannot encode odd dimensions).
-pub(crate) fn requires_even_dimensions(file_type: u32, chroma_444: bool, colorspace: i32) -> bool {
-    if chroma_444 || colorspace == 3 {
-        return false;
-    }
-    matches!(
-        &file_type.to_be_bytes(),
-        b"NukA" | b"Nuk9" | b"Nuk8" | b"NukH" | b"NukV"
-    )
-}
-
-/// Reject odd width/height when exporting with 4:2:0 chroma subsampling.
+/// Reject odd dimensions incompatible with the selected chroma subsampling.
+/// `chroma_mode`: 0=4:2:0 (even width & height), 1=4:4:4 (any), 2=4:2:2
+/// (even width only), 3=RGB (any).
 pub(crate) fn validate_dimensions_for_420(
     file_type: u32,
     width: i32,
     height: i32,
-    chroma_444: bool,
+    chroma_mode: i32,
     colorspace: i32,
 ) -> Option<OutputSettingsError> {
-    if requires_even_dimensions(file_type, chroma_444, colorspace)
-        && width > 0
-        && height > 0
-        && (width % 2 != 0 || height % 2 != 0)
-    {
-        return Some(OutputSettingsError::InvalidPixelFormat);
+    if colorspace == 3 || width <= 0 || height <= 0 {
+        return None;
     }
-    None
+    let is_yuv_video = matches!(
+        &file_type.to_be_bytes(),
+        b"NukA" | b"Nuk9" | b"Nuk8" | b"NukH" | b"NukV"
+    );
+    if !is_yuv_video {
+        return None;
+    }
+    match chroma_mode {
+        0 if width % 2 != 0 || height % 2 != 0 => Some(OutputSettingsError::InvalidPixelFormat),
+        2 if width % 2 != 0 => Some(OutputSettingsError::InvalidPixelFormat),
+        _ => None,
+    }
 }
 
 pub unsafe fn handle_validate_output_settings(
@@ -495,7 +501,7 @@ pub unsafe fn handle_validate_output_settings(
     let mut encoder_choice = 0;
     let mut width = 0;
     let mut height = 0;
-    let mut chroma_444 = false;
+    let mut chroma_mode = 0;
 
     if let Some(get_basic_suite) = std_parms.getSPBasicSuite {
         let basic_suite_ptr = get_basic_suite();
@@ -515,7 +521,7 @@ pub unsafe fn handle_validate_output_settings(
                     encoder_choice = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeAV1Encoder\0", encoder_choice);
                     width = get_int_param(param_suite, rec.exporterPluginID, 0, ADBEVideoWidth, width);
                     height = get_int_param(param_suite, rec.exporterPluginID, 0, ADBEVideoHeight, height);
-                    chroma_444 = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeChromaSubsampling\0", 0) == 1;
+                    chroma_mode = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeChromaSubsampling\0", 0);
                     if let Some(release_suite) = basic_suite.ReleaseSuite {
                         release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                     }
@@ -525,7 +531,7 @@ pub unsafe fn handle_validate_output_settings(
     }
 
     match validate_codec_container(file_type, container, colorspace, encoder_choice)
-        .or_else(|| validate_dimensions_for_420(file_type, width, height, chroma_444, colorspace))
+        .or_else(|| validate_dimensions_for_420(file_type, width, height, chroma_mode, colorspace))
     {
         Some(OutputSettingsError::IncompatibleVideoCodec) => {
             PrExportReturnValue_exportReturn_IncompatibleVideoCodec as prMALError
@@ -637,11 +643,30 @@ mod tests {
                 Some(OutputSettingsError::IncompatibleVideoCodec)
             );
         }
-        // 4444 alpha is not implemented yet.
-        assert_eq!(
-            validate_codec_container(ft(b"NukP"), 4, 3, 0),
-            Some(OutputSettingsError::InvalidPixelFormat)
-        );
+        // ProRes 4444 alpha (colorspace 3) is supported via yuva444p10le.
+        assert_eq!(validate_codec_container(ft(b"NukP"), 4, 3, 0), None);
+    }
+
+    #[test]
+    fn hap_requires_mov_and_rejects_hdr() {
+        for c in [4, 5, 6] {
+            assert_eq!(validate_codec_container(ft(b"NukQ"), c, 0, 0), None);
+            assert_eq!(validate_codec_container(ft(b"NukQ"), c, 3, 0), None);
+            assert_eq!(
+                validate_codec_container(ft(b"NukQ"), c, 1, 0),
+                Some(OutputSettingsError::InvalidPixelFormat)
+            );
+            assert_eq!(
+                validate_codec_container(ft(b"NukQ"), c, 2, 0),
+                Some(OutputSettingsError::InvalidPixelFormat)
+            );
+        }
+        for c in [0, 1, 2, 3, 7] {
+            assert_eq!(
+                validate_codec_container(ft(b"NukQ"), c, 0, 0),
+                Some(OutputSettingsError::IncompatibleVideoCodec)
+            );
+        }
     }
 
     #[test]
@@ -658,23 +683,30 @@ mod tests {
     }
 
     #[test]
-    fn odd_resolution_guard_for_420() {
+    fn odd_resolution_guard_for_chroma_modes() {
         for f in [ft(b"NukH"), ft(b"NukV"), ft(b"NukA"), ft(b"Nuk9"), ft(b"Nuk8")] {
-            assert_eq!(validate_dimensions_for_420(f, 1920, 1080, false, 0), None);
+            assert_eq!(validate_dimensions_for_420(f, 1920, 1080, 0, 0), None);
             assert_eq!(
-                validate_dimensions_for_420(f, 1921, 1080, false, 0),
+                validate_dimensions_for_420(f, 1921, 1080, 0, 0),
                 Some(OutputSettingsError::InvalidPixelFormat)
             );
             assert_eq!(
-                validate_dimensions_for_420(f, 1920, 1081, false, 0),
+                validate_dimensions_for_420(f, 1920, 1081, 0, 0),
                 Some(OutputSettingsError::InvalidPixelFormat)
             );
-            // 4:4:4 allows odd dimensions.
-            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, true, 0), None);
+            // 4:4:4 (1) and RGB (3) allow odd dimensions.
+            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, 1, 0), None);
+            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, 3, 0), None);
+            // 4:2:2 (2) requires even width only.
+            assert_eq!(validate_dimensions_for_420(f, 1920, 1081, 2, 0), None);
+            assert_eq!(
+                validate_dimensions_for_420(f, 1921, 1080, 2, 0),
+                Some(OutputSettingsError::InvalidPixelFormat)
+            );
         }
-        // GIF, WebP, ProRes, and Audio-Only are exempt.
-        for f in [ft(b"NukG"), ft(b"NukW"), ft(b"NukP"), ft(b"NukS")] {
-            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, false, 0), None);
+        // GIF, WebP, ProRes, HAP, and Audio-Only are exempt.
+        for f in [ft(b"NukG"), ft(b"NukW"), ft(b"NukP"), ft(b"NukQ"), ft(b"NukS")] {
+            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, 0, 0), None);
         }
     }
 }

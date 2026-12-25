@@ -188,6 +188,13 @@ jobs:
 
     - name: Build universal bundle
       shell: bash
+      env:
+        MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+        MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+        APPLE_ID: ${{ secrets.APPLE_ID }}
+        APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
       run: |
         VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d'"' -f2)
         if [[ "v$VERSION" != "$GITHUB_REF_NAME" ]]; then
@@ -202,8 +209,6 @@ jobs:
           -output output/NukeAV.bundle/Contents/MacOS/NukeAV
         lipo -info output/NukeAV.bundle/Contents/MacOS/NukeAV
         chmod +x output/NukeAV.bundle/Contents/MacOS/NukeAV
-        # lipo invalidates the per-slice signature; sign the universal binary.
-        codesign --force --sign - output/NukeAV.bundle/Contents/MacOS/NukeAV
 
         cat <<EOF > output/NukeAV.bundle/Contents/Info.plist
         <?xml version="1.0" encoding="UTF-8"?>
@@ -230,8 +235,39 @@ jobs:
         </plist>
         EOF
 
-        cd output
-        zip -r NukeAV-macOS.zip NukeAV.bundle
+        if [[ -n "$MACOS_CERT_P12" && -n "$MACOS_CERT_PASSWORD" && -n "$MACOS_SIGN_IDENTITY" ]]; then
+          echo "Signing NukeAV.bundle with Developer ID..."
+          KEYCHAIN_PATH="$RUNNER_TEMP/build.keychain-db"
+          KEYCHAIN_PASS=$(uuidgen)
+          CERT_PATH="$RUNNER_TEMP/cert.p12"
+          trap 'rm -f "$CERT_PATH"; security delete-keychain "$KEYCHAIN_PATH" 2>/dev/null || true' EXIT
+          echo "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH"
+          codesign --force --deep --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" output/NukeAV.bundle
+          cd output
+          zip -r NukeAV-macOS.zip NukeAV.bundle
+          if [[ -n "$APPLE_ID" && -n "$APPLE_TEAM_ID" && -n "$APPLE_APP_PASSWORD" ]]; then
+            echo "Notarizing NukeAV-macOS.zip..."
+            xcrun notarytool submit NukeAV-macOS.zip \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple NukeAV.bundle
+            rm -f NukeAV-macOS.zip
+            zip -r NukeAV-macOS.zip NukeAV.bundle
+          fi
+        else
+          echo "No Apple Developer ID secrets configured; using ad-hoc signature."
+          # lipo invalidates the per-slice signature; sign the universal binary.
+          codesign --force --sign - output/NukeAV.bundle/Contents/MacOS/NukeAV
+          cd output
+          zip -r NukeAV-macOS.zip NukeAV.bundle
+        fi
 
     - name: Upload universal macOS artifact
       uses: actions/upload-artifact@v7

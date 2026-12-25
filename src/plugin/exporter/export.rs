@@ -12,18 +12,22 @@ const FOURCC_GIF: u32 = u32::from_be_bytes(*b"NukG");
 const FOURCC_WEBP: u32 = u32::from_be_bytes(*b"NukW");
 const FOURCC_PRORES: u32 = u32::from_be_bytes(*b"NukP");
 const FOURCC_AUDIO: u32 = u32::from_be_bytes(*b"NukS");
+const FOURCC_HAP: u32 = u32::from_be_bytes(*b"NukQ");
 const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
 const MULTIPASS_HARDWARE_PASSES: i32 = 1;
 
-/// Choose ordered video encoder candidates. Selecting 4:4:4 chroma or lossless
-/// CRF 0 forces software encoders that support those modes.
+/// Choose ordered video encoder candidates. Selecting 4:4:4/4:2:2/RGB chroma
+/// or lossless CRF 0 forces software encoders that support those modes.
 pub(crate) fn select_vcodec_candidates(
     codec_choice: i32,
     encoder_choice: i32,
-    chroma_444: bool,
+    chroma_mode: i32,
     lossless_crf0: bool,
 ) -> &'static [&'static str] {
-    if chroma_444 || lossless_crf0 {
+    if codec_choice == 3 && chroma_mode == 3 {
+        return &["libx264rgb"];
+    }
+    if chroma_mode != 0 || lossless_crf0 {
         match codec_choice {
             0 => return &["libaom-av1"],
             3 => return &["libx264"],
@@ -52,6 +56,7 @@ pub(crate) fn select_vcodec_candidates(
         (5, _) => &["gif"],
         (6, _) => &["libwebp_anim"],
         (7, _) => &["prores_ks"],
+        (8, _) => &["hap"],
         _ => &["libaom-av1"],
     }
 }
@@ -322,6 +327,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 6 // WebP
                             } else if export_rec.fileType == FOURCC_PRORES {
                                 7 // ProRes
+                            } else if export_rec.fileType == FOURCC_HAP {
+                                8 // HAP
                             } else {
                                 2 // VP8 (fallback)
                             };
@@ -346,7 +353,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut tier = -1;
                             let mut colorspace = 0;
                             let mut include_alpha = false;
-                            let chroma_444: bool;
+                            let chroma_mode: i32;
+                            let hap_format: i32;
+                            let split_audio_tracks: bool;
                             let mut gif_max_colors = 256;
                             let mut gif_dither = 0;
                             let mut gif_loop_count = 0;
@@ -413,7 +422,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 multiplexer_choice = get_int_param(param_suite, pid, 0, b"ADBEExporterMultiplexerDropdown\0", multiplexer_choice);
                                 colorspace = get_int_param(param_suite, pid, 0, b"NukeVideoColorSpace\0", colorspace);
                                 include_alpha = get_int_param(param_suite, pid, 0, b"NukeIncludeAlpha\0", if include_alpha { 1 } else { 0 }) != 0;
-                                chroma_444 = get_int_param(param_suite, pid, 0, b"NukeChromaSubsampling\0", 0) == 1;
+                                chroma_mode = get_int_param(param_suite, pid, 0, b"NukeChromaSubsampling\0", 0);
+                                hap_format = get_int_param(param_suite, pid, 0, b"NukeHapFormat\0", 0);
+                                split_audio_tracks = get_int_param(param_suite, pid, 0, b"NukeSplitAudioTracks\0", 0) != 0;
                                 gif_max_colors = get_int_param(param_suite, pid, 0, b"NukeGifMaxColors\0", gif_max_colors).clamp(2, 256);
                                 gif_dither = get_int_param(param_suite, pid, 0, b"NukeGifDither\0", gif_dither).clamp(0, 3);
                                 gif_loop_count = get_int_param(param_suite, pid, 0, b"NukeGifLoop\0", gif_loop_count).clamp(0, 65535);
@@ -500,7 +511,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let vcodec_candidates = select_vcodec_candidates(
                                 codec_choice,
                                 encoder_choice,
-                                chroma_444,
+                                chroma_mode,
                                 lossless_crf0,
                             );
 
@@ -762,7 +773,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         webp_quality,
                                                         webp_lossless,
                                                         webp_loop_count,
-                                                        chroma_444,
+                                                        chroma_mode,
+                                                        hap_format,
                                                     ) {
                                                         Ok(enc) => {
                                                             selected_vcodec = Some(candidate);
@@ -826,7 +838,8 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     webp_quality,
                                                     webp_lossless,
                                                     webp_loop_count,
-                                                    chroma_444,
+                                                    chroma_mode,
+                                                    hap_format,
                                                 );
                                             }
 
@@ -858,6 +871,24 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                 } else {
                                                     1
                                                 };
+                                                let mut stem_encoders: Vec<crate::exporter::ffmpeg::FFmpegEncoder> = Vec::new();
+                                                if split_audio_tracks && channels >= 2 && pass_num == total_passes {
+                                                    let stem_ch = if channels >= 4 && channels % 2 == 0 { 2 } else { 1 };
+                                                    let stem_count = (channels / stem_ch) as usize;
+                                                    for idx in 0..stem_count {
+                                                        let stem_path = crate::exporter::ffmpeg::stem_track_path(&output_path, idx + 1);
+                                                        if let Ok(s_enc) = crate::exporter::ffmpeg::FFmpegEncoder::new_audio_only(
+                                                            &stem_path,
+                                                            "flac",
+                                                            10,
+                                                            sample_rate as i32,
+                                                            stem_ch,
+                                                            audio_bitrate,
+                                                        ) {
+                                                            stem_encoders.push(s_enc);
+                                                        }
+                                                    }
+                                                }
                                                 let start_instant = std::time::Instant::now();
                                                 log_debug(&format!("Starting render loop. total_frames: {}", total_frames));
 
@@ -982,6 +1013,14 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 };
                                                                 let frame_slice = core::slice::from_raw_parts(frame_ptr, frame_len);
 
+                                                                if let Some(ref samples) = audio_samples
+                                                                    && !stem_encoders.is_empty()
+                                                                {
+                                                                    let stems = crate::exporter::ffmpeg::split_audio_into_stem_tracks(samples);
+                                                                    for (s_enc, stem) in stem_encoders.iter_mut().zip(stems.iter()) {
+                                                                        let _ = s_enc.encode_frame(None, Some(stem));
+                                                                    }
+                                                                }
                                                                 if let Err(e) = encoder.encode_frame(Some((frame_slice, frame_row_bytes)), audio_samples.as_deref()) {
                                                                     log_debug(&format!("Error during encode_frame: {}", e));
                                                                     crate::log_debug!("Export error during encode_frame: {}", e);
@@ -1107,6 +1146,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     current_time += ticks_per_frame;
                                                 }
                                                 log_debug(&format!("Render loop finished. Total frames: {}", frame_index));
+                                                for mut s_enc in stem_encoders {
+                                                    let _ = s_enc.finish();
+                                                }
                                                 if let Err(e) = encoder.finish() {
                                                     log_debug(&format!("Error during encoder.finish: {}", e));
                                                     crate::log_debug!("Export error during finish: {}", e);
@@ -1269,15 +1311,18 @@ mod tests {
     }
 
     #[test]
-    fn chroma_444_and_crf0_force_software_encoders() {
-        assert_eq!(super::select_vcodec_candidates(3, 0, true, false), &["libx264"]);
-        assert_eq!(super::select_vcodec_candidates(4, 0, true, false), &["libx265"]);
-        assert_eq!(super::select_vcodec_candidates(0, 0, true, false), &["libaom-av1"]);
-        assert_eq!(super::select_vcodec_candidates(3, 2, false, true), &["libx264"]);
-        assert_eq!(super::select_vcodec_candidates(4, 2, false, true), &["libx265"]);
-        assert_eq!(super::select_vcodec_candidates(0, 2, false, true), &["libaom-av1"]);
+    fn chroma_and_crf0_select_expected_encoders() {
+        assert_eq!(super::select_vcodec_candidates(3, 0, 1, false), &["libx264"]);
+        assert_eq!(super::select_vcodec_candidates(3, 0, 2, false), &["libx264"]);
+        assert_eq!(super::select_vcodec_candidates(3, 0, 3, false), &["libx264rgb"]);
+        assert_eq!(super::select_vcodec_candidates(4, 0, 1, false), &["libx265"]);
+        assert_eq!(super::select_vcodec_candidates(0, 0, 1, false), &["libaom-av1"]);
+        assert_eq!(super::select_vcodec_candidates(3, 2, 0, true), &["libx264"]);
+        assert_eq!(super::select_vcodec_candidates(4, 2, 0, true), &["libx265"]);
+        assert_eq!(super::select_vcodec_candidates(0, 2, 0, true), &["libaom-av1"]);
+        assert_eq!(super::select_vcodec_candidates(8, 0, 0, false), &["hap"]);
         // Standard 4:2:0 mode preserves hardware-first priority.
-        assert_eq!(super::select_vcodec_candidates(3, 0, false, false)[0], "h264_nvenc");
-        assert_eq!(super::select_vcodec_candidates(0, 0, false, false)[0], "av1_nvenc");
+        assert_eq!(super::select_vcodec_candidates(3, 0, 0, false)[0], "h264_nvenc");
+        assert_eq!(super::select_vcodec_candidates(0, 0, 0, false)[0], "av1_nvenc");
     }
 }

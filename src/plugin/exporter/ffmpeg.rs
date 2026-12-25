@@ -241,6 +241,34 @@ pub(crate) fn is_420_pix_fmt(fmt: AVPixelFormat) -> bool {
     )
 }
 
+/// Whether a pixel format uses 4:2:2 chroma subsampling (requiring even width).
+pub(crate) fn is_422_pix_fmt(fmt: AVPixelFormat) -> bool {
+    matches!(fmt, AV_PIX_FMT_YUV422P | AV_PIX_FMT_YUV422P10LE)
+}
+
+/// Derive a per-track FLAC stem output path alongside `base_path`.
+pub(crate) fn stem_track_path(base_path: &str, track_1based: usize) -> String {
+    let p = std::path::Path::new(base_path);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("output");
+    let parent = p.parent();
+    let filename = format!("{}_track{}.flac", stem, track_1based);
+    match parent {
+        Some(dir) if !dir.as_os_str().is_empty() => dir.join(filename).to_string_lossy().into_owned(),
+        _ => filename,
+    }
+}
+
+/// Split interleaved-concept channel buffers into separate stem tracks.
+/// Even channel counts >= 4 group into stereo pairs (e.g. 4ch -> 2 stereo
+/// stems, 6ch -> 3 stereo stems); 2ch splits into mono L/R stems.
+pub(crate) fn split_audio_into_stem_tracks(channels: &[Vec<f32>]) -> Vec<Vec<Vec<f32>>> {
+    if channels.len() >= 4 && channels.len().is_multiple_of(2) {
+        channels.chunks_exact(2).map(|pair| pair.to_vec()).collect()
+    } else {
+        channels.iter().map(|ch| vec![ch.clone()]).collect()
+    }
+}
+
 impl FFmpegEncoder {
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
@@ -287,7 +315,8 @@ impl FFmpegEncoder {
         webp_quality: f64,
         webp_lossless: bool,
         webp_loop_count: i32,
-        chroma_444: bool,
+        chroma_mode: i32,
+        hap_format: i32,
     ) -> Result<Self, String> {
         let c_output_path = CString::new(output_path).map_err(|_| "Invalid path")?;
         let c_vcodec_name = CString::new(vcodec_name).map_err(|_| "Invalid codec name")?;
@@ -400,6 +429,7 @@ impl FFmpegEncoder {
         let is_gif = vcodec_name == "gif";
         let is_webp = vcodec_name.contains("webp");
         let is_prores = vcodec_name.starts_with("prores");
+        let is_hap = vcodec_name == "hap";
         // GIF/WebP muxers carry no audio stream in this pipeline.
         let audio_enabled = audio_enabled && !is_gif && !is_webp;
 
@@ -408,6 +438,8 @@ impl FFmpegEncoder {
         let want_alpha = include_alpha
             && container_choice == 7
             && (vcodec_name.contains("vp9") || vcodec_name == "libvpx");
+        let want_prores_alpha = is_prores && (include_alpha || colorspace == 3);
+        let want_hap_alpha = is_hap && (hap_format == 1 || include_alpha || colorspace == 3);
 
         // Pick the best pixel format supported by this specific encoder.
         // Hardware encoders (av1_amf, av1_nvenc, av1_qsv) require p010le for 10-bit
@@ -418,21 +450,37 @@ impl FFmpegEncoder {
             &[AV_PIX_FMT_PAL8, AV_PIX_FMT_RGB8, AV_PIX_FMT_BGR8]
         } else if is_webp {
             &[AV_PIX_FMT_BGRA, AV_PIX_FMT_ARGB, AV_PIX_FMT_YUVA420P, AV_PIX_FMT_RGBA]
+        } else if is_hap {
+            if want_hap_alpha {
+                &[AV_PIX_FMT_RGBA]
+            } else {
+                &[AV_PIX_FMT_RGBA, AV_PIX_FMT_RGB0]
+            }
         } else if is_prores {
-            // prores_ks accepts only 10-bit 4:2:2 / 4:4:4 (and yuva444p for
-            // 4444). 4444/XQ carry 4:4:4; the 422 family is 4:2:2.
-            if profile >= AV_PROFILE_PRORES_4444 as i32 {
+            // prores_ks accepts only 10-bit 4:2:2 / 4:4:4 (and yuva444p10le for
+            // 4444 with alpha). 4444/XQ carry 4:4:4; the 422 family is 4:2:2.
+            if want_prores_alpha {
+                &[AV_PIX_FMT_YUVA444P10LE, AV_PIX_FMT_YUV444P10LE]
+            } else if profile >= AV_PROFILE_PRORES_4444 as i32 {
                 &[AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV422P10LE]
             } else {
                 &[AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV444P10LE]
             }
+        } else if vcodec_name == "libx264rgb" || chroma_mode == 3 {
+            &[AV_PIX_FMT_BGR24, AV_PIX_FMT_RGB24, AV_PIX_FMT_GBRP]
         } else if want_alpha {
             &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P]
-        } else if chroma_444 && colorspace != 3 {
+        } else if chroma_mode == 1 && colorspace != 3 {
             if colorspace == 1 || colorspace == 2 {
                 &[AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV420P]
             } else {
                 &[AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV420P]
+            }
+        } else if chroma_mode == 2 && colorspace != 3 {
+            if colorspace == 1 || colorspace == 2 {
+                &[AV_PIX_FMT_YUV422P10LE, AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV420P]
+            } else {
+                &[AV_PIX_FMT_YUV422P, AV_PIX_FMT_YUV420P]
             }
         } else if colorspace == 1 || colorspace == 2 {
             if vcodec_name.contains("nvenc") || vcodec_name.contains("amf") || vcodec_name.contains("qsv") {
@@ -500,15 +548,26 @@ impl FFmpegEncoder {
                 dst_fmt
             ));
         }
-        // Odd resolution guard: 4:2:0 subsampling cannot encode odd width/height.
-        if !is_gif && !is_webp && is_420_pix_fmt(dst_fmt) && (width % 2 != 0 || height % 2 != 0) {
-            free_codec_stats_in(codec_ctx);
-            avcodec_free_context(&mut codec_ctx);
-            avformat_free_context(fmt_ctx);
-            return Err(format!(
-                "4:2:0 pixel format requires even dimensions, got {}x{}; use even width/height or select 4:4:4 chroma subsampling",
-                width, height
-            ));
+        // Odd resolution guard: 4:2:0 requires even W & H; 4:2:2 requires even W.
+        if !is_gif && !is_webp && !is_prores && !is_hap {
+            if is_420_pix_fmt(dst_fmt) && (width % 2 != 0 || height % 2 != 0) {
+                free_codec_stats_in(codec_ctx);
+                avcodec_free_context(&mut codec_ctx);
+                avformat_free_context(fmt_ctx);
+                return Err(format!(
+                    "4:2:0 pixel format requires even dimensions, got {}x{}; use even width/height or select 4:4:4/RGB",
+                    width, height
+                ));
+            }
+            if is_422_pix_fmt(dst_fmt) && width % 2 != 0 {
+                free_codec_stats_in(codec_ctx);
+                avcodec_free_context(&mut codec_ctx);
+                avformat_free_context(fmt_ctx);
+                return Err(format!(
+                    "4:2:2 pixel format requires even width, got {}x{}; use even width or select 4:4:4/RGB",
+                    width, height
+                ));
+            }
         }
         (*codec_ctx).pix_fmt = dst_fmt;
         (*codec_ctx).bit_rate = bitrate;
@@ -881,7 +940,9 @@ impl FFmpegEncoder {
             // prores_ks reads its own private `profile` option (offset in
             // ProresContext), not avctx->profile. Values match
             // AV_PROFILE_PRORES_* (0 proxy .. 5 XQ); default 422 HQ.
-            let prores_profile = if profile >= 0 {
+            let prores_profile = if want_prores_alpha {
+                profile.max(AV_PROFILE_PRORES_4444 as i32)
+            } else if profile >= 0 {
                 profile
             } else {
                 AV_PROFILE_PRORES_HQ as i32
@@ -893,6 +954,23 @@ impl FFmpegEncoder {
                 prores_profile as i64,
                 0,
             );
+            if want_prores_alpha {
+                let alpha_opt = CString::new("alpha_bits").unwrap();
+                av_opt_set_int((*codec_ctx).priv_data, alpha_opt.as_ptr(), 16, 0);
+            }
+        }
+
+        if is_hap {
+            let hap_fmt_str = if want_hap_alpha {
+                "hap_alpha"
+            } else if hap_format == 2 {
+                "hap_q"
+            } else {
+                "hap"
+            };
+            let opt = CString::new("format").unwrap();
+            let val = CString::new(hap_fmt_str).unwrap();
+            av_opt_set((*codec_ctx).priv_data, opt.as_ptr(), val.as_ptr(), 0);
         }
 
         // Configure profile if it's not default (0 or greater)
@@ -2560,7 +2638,8 @@ mod tests {
                 80.0,
                 false,
                 0,
-                false,
+                0,
+                0,
             )
             .expect("ProRes encoder should open");
 
@@ -2642,7 +2721,8 @@ mod tests {
                 80.0,
                 false,
                 0,
-                false,
+                0,
+                0,
             )
             .expect("GIF encoder should open");
 
@@ -2681,7 +2761,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "gif", 32, 32, 25, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
                 128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 1, 0.0, "", 0, None,
-                false, 32, 0, 0, 80.0, false, 0, false,
+                false, 32, 0, 0, 80.0, false, 0, 0, 0,
             )
             .expect("GIF encoder should open");
 
@@ -2858,7 +2938,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "gif", 32, 32, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
                 128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 5, 0.0, "", 0, None,
-                false, 32, 0, 0, 80.0, false, 0, false,
+                false, 32, 0, 0, 80.0, false, 0, 0, 0,
             )
             .expect("GIF encoder should open");
 
@@ -2894,7 +2974,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "libwebp_anim", 32, 32, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
                 128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 6, 0.0, "", 0, None,
-                false, 32, 0, 0, 80.0, false, 0, false,
+                false, 32, 0, 0, 80.0, false, 0, 0, 0,
             )
             .expect("WebP encoder should open");
 
@@ -2935,6 +3015,28 @@ mod tests {
     }
 
     #[test]
+    fn is_422_pix_fmt_classifies_subsampling() {
+        assert!(is_422_pix_fmt(AV_PIX_FMT_YUV422P));
+        assert!(is_422_pix_fmt(AV_PIX_FMT_YUV422P10LE));
+        assert!(!is_422_pix_fmt(AV_PIX_FMT_YUV420P));
+        assert!(!is_422_pix_fmt(AV_PIX_FMT_YUV444P));
+    }
+
+    #[test]
+    fn stem_path_and_track_splitting() {
+        assert_eq!(stem_track_path("out/video.mp4", 1), "out/video_track1.flac");
+        assert_eq!(stem_track_path("clip.mov", 2), "clip_track2.flac");
+        let ch4 = vec![vec![0.1f32; 4], vec![0.2; 4], vec![0.3; 4], vec![0.4; 4]];
+        let stems4 = split_audio_into_stem_tracks(&ch4);
+        assert_eq!(stems4.len(), 2);
+        assert_eq!(stems4[0].len(), 2);
+        let ch2 = vec![vec![0.1f32; 4], vec![0.2; 4]];
+        let stems2 = split_audio_into_stem_tracks(&ch2);
+        assert_eq!(stems2.len(), 2);
+        assert_eq!(stems2[0].len(), 1);
+    }
+
+    #[test]
     #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
     fn h264_444_lossless_export_with_real_ffmpeg() {
         unsafe {
@@ -2943,7 +3045,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "libx264", 65, 49, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 1, 0,
                 128_000, 33, -1, -1, -1, 0, 0, 0, 0, true, true, 0, 0, 1, 0.0, "", 0, None,
-                false, 256, 0, 0, 80.0, false, 0, true,
+                false, 256, 0, 0, 80.0, false, 0, 1, 0,
             )
             .expect("libx264 4:4:4 lossless should open even for odd dimensions");
             let frame: Vec<u8> = (0..65 * 49)
@@ -2959,6 +3061,144 @@ mod tests {
             let size = std::fs::metadata(&out).expect("output exists").len();
             let _ = std::fs::remove_file(&out);
             assert!(size > 200, "4:4:4 lossless MP4 too small: {size}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn prores_4444_alpha_export_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_prores_alpha_{}.mov", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path, "prores_ks", 64, 48, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
+                128_000, 33, 4, -1, -1, 3, 4, 0, 0, true, true, 0, 0, 4, 0.0, "", 0, None,
+                true, 256, 0, 0, 80.0, false, 0, 0, 0,
+            )
+            .expect("ProRes 4444 alpha encoder should open");
+            let frame: Vec<u8> = (0..64 * 48)
+                .flat_map(|i| {
+                    let v = (i % 251) as u8;
+                    [v, v.wrapping_mul(3), v.wrapping_mul(7), if i % 5 == 0 { 0 } else { 200 }]
+                })
+                .collect();
+            for _ in 0..2 {
+                enc.encode_frame(Some((&frame, 64 * 4)), None).expect("encode ProRes 4444 alpha frame");
+            }
+            enc.finish().expect("finish ProRes 4444 alpha MOV");
+            let size = std::fs::metadata(&out).expect("output exists").len();
+            assert!(size > 1000, "ProRes 4444 alpha output too small: {size}");
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn hap_export_roundtrip_with_real_ffmpeg() {
+        unsafe {
+            for (hap_fmt, include_alpha) in [(0, false), (1, true)] {
+                let out = std::env::temp_dir().join(format!(
+                    "nukeav_hap_{}_{}.mov",
+                    hap_fmt,
+                    std::process::id()
+                ));
+                let path = out.to_str().expect("temp path is UTF-8");
+                let mut enc = FFmpegEncoder::new(
+                    path, "hap", 64, 48, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
+                    128_000, 33, -1, -1, -1, if include_alpha { 3 } else { 0 }, 4, 0, 0, true,
+                    true, 0, 0, 4, 0.0, "", 0, None, include_alpha, 256, 0, 0, 80.0, false, 0, 0,
+                    hap_fmt,
+                )
+                .expect("HAP encoder should open");
+                let frame: Vec<u8> = (0..64 * 48)
+                    .flat_map(|i| {
+                        let v = (i % 251) as u8;
+                        [v, v.wrapping_mul(3), v.wrapping_mul(7), if i % 3 == 0 { 128 } else { 255 }]
+                    })
+                    .collect();
+                for _ in 0..2 {
+                    enc.encode_frame(Some((&frame, 64 * 4)), None).expect("encode HAP frame");
+                }
+                enc.finish().expect("finish HAP MOV");
+                let c_path = std::ffi::CString::new(path).unwrap();
+                let mut fmt_ctx: *mut AVFormatContext = ptr::null_mut();
+                assert_eq!(avformat_open_input(&mut fmt_ctx, c_path.as_ptr(), ptr::null_mut(), ptr::null_mut()), 0);
+                assert!(avformat_find_stream_info(fmt_ctx, ptr::null_mut()) >= 0);
+                assert_eq!((*(*(*fmt_ctx).streams)).codecpar.read().codec_id, AV_CODEC_ID_HAP);
+                avformat_close_input(&mut fmt_ctx);
+                let _ = std::fs::remove_file(&out);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn h264_422_and_rgb_export_with_real_ffmpeg() {
+        unsafe {
+            // 4:2:2 allows odd height (49) as long as width (64) is even.
+            let out422 = std::env::temp_dir().join(format!("nukeav_h264_422_{}.mp4", std::process::id()));
+            let p422 = out422.to_str().expect("temp path is UTF-8");
+            let mut enc422 = FFmpegEncoder::new(
+                p422, "libx264", 64, 49, 30, 1, 1, 1, 1_000_000, 0.0, false, "aac", 48000, 2, 0,
+                0, 128_000, 33, -1, -1, -1, 0, 0, 0, 0, true, true, 0, 0, 1, 0.0, "", 0, None,
+                false, 256, 0, 0, 80.0, false, 0, 2, 0,
+            )
+            .expect("libx264 4:2:2 should open");
+            let f422: Vec<u8> = [100u8, 150, 200, 255].repeat(64 * 49);
+            for _ in 0..3 {
+                enc422.encode_frame(Some((&f422, 64 * 4)), None).expect("encode 4:2:2 frame");
+            }
+            enc422.finish().expect("finish 4:2:2 MP4");
+            assert!(std::fs::metadata(&out422).expect("422 exists").len() > 200);
+            let _ = std::fs::remove_file(&out422);
+
+            // libx264rgb encodes full RGB (odd W & H allowed).
+            let out_rgb = std::env::temp_dir().join(format!("nukeav_h264_rgb_{}.mp4", std::process::id()));
+            let p_rgb = out_rgb.to_str().expect("temp path is UTF-8");
+            let mut enc_rgb = FFmpegEncoder::new(
+                p_rgb, "libx264rgb", 65, 49, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 1,
+                0, 128_000, 33, -1, -1, -1, 0, 0, 0, 0, true, true, 0, 0, 1, 0.0, "", 0, None,
+                false, 256, 0, 0, 80.0, false, 0, 3, 0,
+            )
+            .expect("libx264rgb should open");
+            let f_rgb: Vec<u8> = [40u8, 220, 80, 255].repeat(65 * 49);
+            for _ in 0..3 {
+                enc_rgb.encode_frame(Some((&f_rgb, 65 * 4)), None).expect("encode RGB frame");
+            }
+            enc_rgb.finish().expect("finish RGB MP4");
+            assert!(std::fs::metadata(&out_rgb).expect("rgb exists").len() > 200);
+            let _ = std::fs::remove_file(&out_rgb);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn per_track_audio_stem_export_with_real_ffmpeg() {
+        unsafe {
+            let ch4: Vec<Vec<f32>> = (0..4)
+                .map(|c| {
+                    let freq = 220.0 + c as f32 * 110.0;
+                    (0..12_000)
+                        .map(|i| (i as f32 * freq * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 0.25)
+                        .collect()
+                })
+                .collect();
+            let stems = split_audio_into_stem_tracks(&ch4);
+            assert_eq!(stems.len(), 2);
+            let base = std::env::temp_dir()
+                .join(format!("nukeav_stem_{}.mov", std::process::id()))
+                .to_string_lossy()
+                .into_owned();
+            for (idx, stem) in stems.iter().enumerate() {
+                let p = stem_track_path(&base, idx + 1);
+                let mut enc = FFmpegEncoder::new_audio_only(&p, "flac", 10, 48_000, stem.len() as i32, 192_000)
+                    .expect("stem FLAC encoder should open");
+                enc.encode_frame(None, Some(stem)).expect("encode stem");
+                enc.finish().expect("finish stem");
+                let bytes = std::fs::read(&p).expect("stem output exists");
+                let _ = std::fs::remove_file(&p);
+                assert!(bytes.starts_with(b"fLaC"), "invalid stem FLAC header");
+            }
         }
     }
 
