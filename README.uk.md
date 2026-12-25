@@ -78,6 +78,9 @@ NukeAV — це **безкоштовна open-source** альтернатива 
    ```
 4. Перезапустіть **Adobe Premiere Pro / After Effects / Media Encoder**.
 
+> [!TIP]
+> **Linux / Wine (`PremiereNux`):** NukeAV також інтегрований у [PremiereNux](https://github.com/BuggingDev/PremiereNux) для прямого відтворення H.264/Opus MP4 у Adobe Premiere Pro під Linux через Wine (`override_mp4=true`, `enable_audio_cache=false`).
+
 ---
 
 ## Ключові можливості
@@ -107,6 +110,22 @@ NukeAV — це **безкоштовна open-source** альтернатива 
 | `audio_passthrough=false \| true` | Зберігати 5.1/7.1 канали замість downmix у стерео. |
 | `color_range=auto \| limited \| full` | Примусовий діапазон кольорів для імпортованих кліпів. |
 | `NUKEAV_DEBUG=1` | Змінна середовища для детального логування (`NukeAV.log` поруч із `config.txt`). |
+
+---
+
+## Часті питання (FAQ)
+
+**Як імпортувати MKV, AV1, VP9 або Opus у Premiere Pro без перекодування?**
+Скопіюйте `NukeAV.prm` (Windows) або `NukeAV.bundle` (macOS) у теку `MediaCore` та перезапустіть Premiere Pro. Після цього `.mkv`, `.webm`, `.ts`, `.flv`, `.avi`, `.ogv`, `.wmv`, `.bik`, `.vob`, `.rmvb` та аудіофайли `.opus`/`.flac`/`.ac3`/`.dts` відкриваються прямо на таймлайні.
+
+**Чи це безкоштовна open-source альтернатива Autokroma Influx та AfterCodecs?**
+Так. NukeAV поширюється під ліцензією GPLv3 і поєднує імпортер та експортер на базі FFmpeg 9.1 в одному плагіні.
+
+**Чи ламає NukeAV нативний імпортер MP4 / MOV від Adobe?**
+Ні. За замовчуванням NukeAV бере лише AV1, VP9, VP8, HAP, Canopus HQX та CineForm. За потреби увімкніть `override_mp4=true` або `override_mov=true` у `config.txt`.
+
+**Чи працює NukeAV на Linux?**
+Так, через Wine у проєкті [PremiereNux](https://github.com/BuggingDev/PremiereNux).
 
 ---
 

@@ -14,7 +14,7 @@
 [![Ko-Fi](https://img.shields.io/badge/Ko--fi-F16061?style=for-the-badge&logo=ko-fi&logoColor=white)](https://ko-fi.com/anarchbyte)
 [![Buy Me A Coffee](https://img.shields.io/badge/Buy%20Me%20A%20Coffee-FFDD00?style=for-the-badge&logo=buy-me-a-coffee&logoColor=black)](https://buymeacoffee.com/anarchbyte)
 
-[Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [Building from Source](#building-from-source) • [Roadmap](ROADMAP.md) • [Contributors](https://github.com/AnarchByte0/NukeAV/graphs/contributors)
+[Installation](#installation) • [Why NukeAV?](#why-nukeav) • [Supported Formats](#supported-formats--hardware-acceleration) • [Key Features](#key-features) • [Configuration](#configuration) • [FAQ](#faq) • [Building from Source](#building-from-source) • [Roadmap](ROADMAP.md) • [Contributors](https://github.com/AnarchByte0/NukeAV/graphs/contributors)
 
 **English** • [Українська](README.uk.md) • [简体中文](README.zh-CN.md)
 
@@ -79,6 +79,9 @@ No compilation or external FFmpeg install is required — grab the pre-built plu
 4. Restart **Adobe Premiere Pro / After Effects / Media Encoder**.
 
 > [!TIP]
+> **Linux / Wine (`PremiereNux`):** NukeAV is also used by [PremiereNux](https://github.com/BuggingDev/PremiereNux) to enable direct H.264/Opus MP4 playback in Adobe Premiere Pro on Linux via Wine (`override_mp4=true`, `enable_audio_cache=false`).
+
+> [!TIP]
 > **Where to find NukeAV in Adobe apps:**
 > - **Importing:** Drag and drop `.mkv`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.ogv`, `.wmv`, `.mp4`, `.mov`, or audio-only files directly into your Project panel.
 > - **Exporting:** In the Export / Media Encoder **Format** dropdown, choose **AV1 (Nuke)**, **VP9 (Nuke)**, or **VP8 (Nuke)**.
@@ -119,6 +122,25 @@ NukeAV creates a configuration file on first run at:
 | `audio_passthrough=false \| true` | Default per-clip preference to keep 5.1/7.1 multichannel audio instead of downmixing to stereo. |
 | `color_range=auto \| limited \| full` | Override detected color range for imported clips. |
 | `NUKEAV_DEBUG=1` | Set as an environment variable to enable verbose diagnostic logging (`NukeAV.log` next to `config.txt`, auto-truncated above 10 MB). |
+
+---
+
+## FAQ
+
+**How do I import MKV, AV1, VP9, or Opus files into Adobe Premiere Pro without transcoding?**
+Copy `NukeAV.prm` (Windows) or `NukeAV.bundle` (macOS) into Adobe's `MediaCore` plug-ins folder and restart Premiere Pro. You can then drag `.mkv`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.ogv`, `.wmv`, `.bik`, `.vob`, `.rmvb`, and audio-only `.opus`/`.flac`/`.ac3`/`.dts` files directly onto your timeline.
+
+**Is NukeAV a free open-source alternative to Autokroma Influx and AfterCodecs?**
+Yes. NukeAV is licensed under GPLv3 (with the Adobe SDK Linking Exception) and combines both an FFmpeg 9.1 importer and exporter in a single plugin.
+
+**Does NukeAV break Adobe's native MP4 / MOV importer?**
+No. By default NukeAV only takes over AV1, VP9, VP8, HAP, Canopus HQX, and CineForm in MP4/MOV so Adobe's native H.264/HEVC importer stays untouched. Set `override_mp4=true` or `override_mov=true` in `config.txt` if you want NukeAV to handle malformed or Opus-in-MP4 files.
+
+**Does NukeAV support multi-track audio and multiple video streams?**
+Yes. Multi-track recordings (such as OBS MKV/TS files) expose every audio track as its own stream in Premiere Pro and After Effects.
+
+**Does NukeAV work on Linux?**
+Yes, via Wine using [PremiereNux](https://github.com/BuggingDev/PremiereNux), which installs NukeAV automatically for direct H.264/Opus MP4 playback.
 
 ---
 

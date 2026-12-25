@@ -78,6 +78,9 @@ NukeAV 是付费 Adobe FFmpeg 插件（如 **Autokroma Influx** 导入器与 **A
    ```
 4. 重启 **Adobe Premiere Pro / After Effects / Media Encoder**。
 
+> [!TIP]
+> **Linux / Wine (`PremiereNux`)：** [PremiereNux](https://github.com/BuggingDev/PremiereNux) 也集成了 NukeAV，用于在 Linux Wine 环境下为 Adobe Premiere Pro 提供 H.264/Opus MP4 直读支持（`override_mp4=true`、`enable_audio_cache=false`）。
+
 ---
 
 ## 核心特性
@@ -107,6 +110,22 @@ NukeAV 是付费 Adobe FFmpeg 插件（如 **Autokroma Influx** 导入器与 **A
 | `audio_passthrough=false \| true` | 保留 5.1/7.1 多声道而非混音为立体声。 |
 | `color_range=auto \| limited \| full` | 覆盖导入素材的色彩范围。 |
 | `NUKEAV_DEBUG=1` | 设置环境变量以开启详细调试日志（生成在 `config.txt` 同级 `NukeAV.log`）。 |
+
+---
+
+## 常见问题 (FAQ)
+
+**如何在不转码的情况下将 MKV、AV1、VP9 或 Opus 导入 Premiere Pro？**
+将 `NukeAV.prm`（Windows）或 `NukeAV.bundle`（macOS）复制到 Adobe `MediaCore` 插件目录并重启 Premiere Pro，即可直接拖入时间线。
+
+**NukeAV 是 Autokroma Influx 和 AfterCodecs 的免费开源替代品吗？**
+是的。NukeAV 基于 GPLv3 开源，在单个插件中同时提供 FFmpeg 9.1 导入与导出功能。
+
+**NukeAV 会影响 Adobe 原生 MP4 / MOV 导入吗？**
+不会。默认仅接管 AV1、VP9、VP8、HAP、Canopus HQX 与 CineForm；如需处理异常或含 Opus 的 MP4，可在 `config.txt` 中设置 `override_mp4=true`。
+
+**支持 Linux 吗？**
+支持通过 [PremiereNux](https://github.com/BuggingDev/PremiereNux) 在 Wine 下运行。
 
 ---
 
