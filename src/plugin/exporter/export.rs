@@ -346,7 +346,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut tier = -1;
                             let mut colorspace = 0;
                             let mut include_alpha = false;
-                            let mut chroma_444 = false;
+                            let chroma_444: bool;
                             let mut gif_max_colors = 256;
                             let mut gif_dither = 0;
                             let mut gif_loop_count = 0;
