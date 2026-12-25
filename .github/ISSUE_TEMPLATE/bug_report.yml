@@ -1,0 +1,59 @@
+name: Bug report
+description: Report a crash, import/export failure, or unexpected output in NukeAV
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Attaching `NukeAV_debug.log` and `ffprobe` output makes fixing bugs much faster.
+
+  - type: input
+    id: nukeav_version
+    attributes:
+      label: NukeAV version
+      placeholder: "e.g. 5.2.0"
+    validations:
+      required: true
+
+  - type: input
+    id: adobe_app
+    attributes:
+      label: Adobe app & version
+      placeholder: "e.g. Premiere Pro 26.0 / After Effects 2027"
+    validations:
+      required: true
+
+  - type: input
+    id: os_gpu
+    attributes:
+      label: OS, CPU & GPU
+      placeholder: "e.g. Windows 11, Ryzen 7 7800X3D, RTX 4070 / macOS 15 M3"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and the exact import/export settings used (codec, container, audio codec, chroma, rate control).
+    validations:
+      required: true
+
+  - type: textarea
+    id: ffprobe
+    attributes:
+      label: ffprobe output
+      description: "Run `ffprobe -hide_banner <yourfile>` on the input (and output if exporting)."
+      render: text
+
+  - type: textarea
+    id: debug_log
+    attributes:
+      label: NukeAV_debug.log / NukeAV.log
+      description: |
+        Attach or paste the log from:
+        - Windows: `%TEMP%\NukeAV_debug.log` or `%APPDATA%\NukeAV\NukeAV.log`
+        - macOS: `~/Library/Application Support/NukeAV/NukeAV.log`
+        (Set `NUKEAV_DEBUG=1` for verbose logging.)
+      render: text

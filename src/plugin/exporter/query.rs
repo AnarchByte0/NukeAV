@@ -213,6 +213,8 @@ pub unsafe fn handle_query_param_summary(std_parms: *mut exportStdParms, param1:
             "H.264"
         } else if file_type == u32::from_be_bytes(*b"NukV") {
             "HEVC"
+        } else if file_type == u32::from_be_bytes(*b"NukS") {
+            "Audio Only"
         } else {
             "AV1"
         };
@@ -243,6 +245,8 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
             7 // webm
         } else if rec.fileType == u32::from_be_bytes(*b"NukP") {
             4 // mov
+        } else if rec.fileType == u32::from_be_bytes(*b"NukS") {
+            10 // flac
         } else {
             1 // mp4
         };
@@ -283,6 +287,9 @@ pub unsafe fn handle_query_export_file_extension(std_parms: *mut exportStdParms,
             1..=3 => "mp4",
             4..=6 => "mov",
             7 => "webm",
+            10 => "flac",
+            11 => "opus",
+            12 => "ogg",
             _ => if file_type == nuka {
                 "mp4"
             } else if file_type == nuk8 || file_type == nuk9 {
@@ -386,8 +393,14 @@ pub(crate) fn validate_codec_container(
     let nuk_h = u32::from_be_bytes(*b"NukH");
     let nuk_v = u32::from_be_bytes(*b"NukV");
     let nuk_p = u32::from_be_bytes(*b"NukP");
+    let nuk_s = u32::from_be_bytes(*b"NukS");
     let is_mov = matches!(container, 4..=6);
-    if file_type == nuk_8 {
+    if file_type == nuk_s {
+        // Dedicated audio-only exporter: FLAC / Opus / Ogg only.
+        if !matches!(container, 10..=12) {
+            return Some(OutputSettingsError::IncompatibleVideoCodec);
+        }
+    } else if file_type == nuk_8 {
         if container != 0 && container != 7 {
             return Some(OutputSettingsError::IncompatibleVideoCodec);
         }
@@ -436,6 +449,36 @@ pub(crate) fn validate_codec_container(
     None
 }
 
+/// Whether the selected exporter/chroma/colorspace requires even width and
+/// height (4:2:0 subsampling cannot encode odd dimensions).
+pub(crate) fn requires_even_dimensions(file_type: u32, chroma_444: bool, colorspace: i32) -> bool {
+    if chroma_444 || colorspace == 3 {
+        return false;
+    }
+    matches!(
+        &file_type.to_be_bytes(),
+        b"NukA" | b"Nuk9" | b"Nuk8" | b"NukH" | b"NukV"
+    )
+}
+
+/// Reject odd width/height when exporting with 4:2:0 chroma subsampling.
+pub(crate) fn validate_dimensions_for_420(
+    file_type: u32,
+    width: i32,
+    height: i32,
+    chroma_444: bool,
+    colorspace: i32,
+) -> Option<OutputSettingsError> {
+    if requires_even_dimensions(file_type, chroma_444, colorspace)
+        && width > 0
+        && height > 0
+        && (width % 2 != 0 || height % 2 != 0)
+    {
+        return Some(OutputSettingsError::InvalidPixelFormat);
+    }
+    None
+}
+
 pub unsafe fn handle_validate_output_settings(
     std_parms: *mut exportStdParms,
     param1: *mut c_void,
@@ -450,6 +493,9 @@ pub unsafe fn handle_validate_output_settings(
     let mut container = crate::exporter::params::default_container(file_type);
     let mut colorspace = 0;
     let mut encoder_choice = 0;
+    let mut width = 0;
+    let mut height = 0;
+    let mut chroma_444 = false;
 
     if let Some(get_basic_suite) = std_parms.getSPBasicSuite {
         let basic_suite_ptr = get_basic_suite();
@@ -467,6 +513,9 @@ pub unsafe fn handle_validate_output_settings(
                     container = get_int_param(param_suite, rec.exporterPluginID, 0, b"ADBEVideoContainer\0", container);
                     colorspace = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeVideoColorSpace\0", colorspace);
                     encoder_choice = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeAV1Encoder\0", encoder_choice);
+                    width = get_int_param(param_suite, rec.exporterPluginID, 0, ADBEVideoWidth, width);
+                    height = get_int_param(param_suite, rec.exporterPluginID, 0, ADBEVideoHeight, height);
+                    chroma_444 = get_int_param(param_suite, rec.exporterPluginID, 0, b"NukeChromaSubsampling\0", 0) == 1;
                     if let Some(release_suite) = basic_suite.ReleaseSuite {
                         release_suite(kPrSDKExportParamSuite.as_ptr() as *const i8, kPrSDKExportParamSuiteVersion as i32);
                     }
@@ -475,7 +524,9 @@ pub unsafe fn handle_validate_output_settings(
         }
     }
 
-    match validate_codec_container(file_type, container, colorspace, encoder_choice) {
+    match validate_codec_container(file_type, container, colorspace, encoder_choice)
+        .or_else(|| validate_dimensions_for_420(file_type, width, height, chroma_444, colorspace))
+    {
         Some(OutputSettingsError::IncompatibleVideoCodec) => {
             PrExportReturnValue_exportReturn_IncompatibleVideoCodec as prMALError
         }
@@ -591,5 +642,39 @@ mod tests {
             validate_codec_container(ft(b"NukP"), 4, 3, 0),
             Some(OutputSettingsError::InvalidPixelFormat)
         );
+    }
+
+    #[test]
+    fn audio_only_container_validation() {
+        for c in [10, 11, 12] {
+            assert_eq!(validate_codec_container(ft(b"NukS"), c, 0, 0), None);
+        }
+        for c in [0, 1, 4, 7] {
+            assert_eq!(
+                validate_codec_container(ft(b"NukS"), c, 0, 0),
+                Some(OutputSettingsError::IncompatibleVideoCodec)
+            );
+        }
+    }
+
+    #[test]
+    fn odd_resolution_guard_for_420() {
+        for f in [ft(b"NukH"), ft(b"NukV"), ft(b"NukA"), ft(b"Nuk9"), ft(b"Nuk8")] {
+            assert_eq!(validate_dimensions_for_420(f, 1920, 1080, false, 0), None);
+            assert_eq!(
+                validate_dimensions_for_420(f, 1921, 1080, false, 0),
+                Some(OutputSettingsError::InvalidPixelFormat)
+            );
+            assert_eq!(
+                validate_dimensions_for_420(f, 1920, 1081, false, 0),
+                Some(OutputSettingsError::InvalidPixelFormat)
+            );
+            // 4:4:4 allows odd dimensions.
+            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, true, 0), None);
+        }
+        // GIF, WebP, ProRes, and Audio-Only are exempt.
+        for f in [ft(b"NukG"), ft(b"NukW"), ft(b"NukP"), ft(b"NukS")] {
+            assert_eq!(validate_dimensions_for_420(f, 1921, 1081, false, 0), None);
+        }
     }
 }

@@ -46,11 +46,11 @@ NukeAV 是付费 Adobe FFmpeg 插件（如 **Autokroma Influx** 导入器与 **A
 | 类别 | 导入（解码） | 导出（编码） |
 | :--- | :--- | :--- |
 | **视频编码** | **AV1** (`dav1d` / `libaom`)、**VP9**、**VP8**（支持 `libvpx` WebM 透明通道）、**H.264 / HEVC** (`.mkv`/`.webm`)、**HAP / HAP Alpha**、**Canopus HQX**、**CineForm**、**FFV1**、**Ut Video**、**MagicYUV**、**HuffYUV**、**ProRes**、**DNxHD**、**Bink**、**RealVideo**、MPEG-1/2/4、VC-1/WMV3、Theora、MJPEG、动态 **WebP / APNG**（透明通道） | **AV1** (NVENC, AMF, QSV, **SVT-AV1**, `libaom`)、**VP9**、**VP8**、**H.264 / HEVC** (NVENC/AMF/QSV/VideoToolbox, `libx264`/`libx265` 真 CRF)、**ProRes** (`prores_ks`)、动态 **GIF** & **WebP** |
-| **封装容器** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.bik`, `.vob`, `.rm`/`.rmvb`, `.webp`, `.apng`, `.mp4`, `.mov` *(未开启 `override_mp4`/`override_mov` 时绝不抢占 Adobe 原生 H.264/HEVC)* | `.mp4` (faststart), `.mov`, `.mkv`, `.webm`, `.3gp`, `.gif`, `.webp` |
+| **封装容器** | `.mkv`, `.mka`, `.webm`, `.ts`, `.m2ts`, `.flv`, `.avi`, `.asf`, `.wmv`, `.ogv`, `.bik`, `.vob`, `.rm`/`.rmvb`, `.webp`, `.apng`, `.mp4`, `.mov` *(未开启 `override_mp4`/`override_mov` 时绝不抢占 Adobe 原生 H.264/HEVC)* | `.mp4` (faststart), `.mov`, `.mkv`, `.webm`, `.3gp`, `.gif`, `.webp`、**纯音频 `.flac` / `.opus` / `.ogg`** |
 | **音频编码** | AAC, Opus, AC3 / E-AC3, DTS, TrueHD, MP3 / MP2, FLAC, Vorbis, ALAC, WMA, PCM (`swresample`，5.1/7.1 自动混音为立体声) | **AAC**, **Opus**, **PCM** (`pcm_s16le`), **FLAC** |
 | **纯音频与多音轨** | `.opus`, `.ogg`/`.oga`, `.flac`, `.ac3`, `.eac3`, `.dts`, `.dtshd`, `.mp3`, `.mka` — 多音轨文件会暴露**所有独立音轨** | — |
 | **GPU 加速** | **D3D11VA** & **CUDA** (Windows)、**VideoToolbox** (macOS)，不支持的规格（Hi10P, 4:2:2/4:4:4）自动回退软件解码 | **NVENC** (NVIDIA), **AMF** (AMD), **QSV** (Intel), **VideoToolbox** (macOS) |
-| **色彩、透明通道与位深** | 8-bit、10-bit+、HDR (32-bit float / 16-bit / 8-bit BGRA)、WebM VP9/VP8 及无损 YUVA/GBRP 透明通道 | 8-bit 4:2:0、10-bit 4:2:0 (HDR)、RGBA、VP9/VP8 WebM **透明通道** |
+| **色彩、透明通道与位深** | 8-bit、10-bit+、HDR (32-bit float / 16-bit / 8-bit BGRA)、WebM VP9/VP8 及无损 YUVA/GBRP 透明通道 | 8-bit 4:2:0、10-bit 4:2:0 (HDR)、**4:4:4 与 CRF 0 无损** (`libx264`/`libx265`/`libaom-av1`)、4:2:0 奇数分辨率校验、RGBA、VP9/VP8 WebM **透明通道** |
 
 ---
 

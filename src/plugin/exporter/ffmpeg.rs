@@ -228,7 +228,21 @@ fn svt_preset_str(ui_preset: i32) -> &'static str {
     }
 }
 
+/// Whether a pixel format uses 4:2:0 chroma subsampling (requiring even
+/// width and height).
+pub(crate) fn is_420_pix_fmt(fmt: AVPixelFormat) -> bool {
+    matches!(
+        fmt,
+        AV_PIX_FMT_YUV420P
+            | AV_PIX_FMT_YUV420P10LE
+            | AV_PIX_FMT_NV12
+            | AV_PIX_FMT_P010LE
+            | AV_PIX_FMT_YUVA420P
+    )
+}
+
 impl FFmpegEncoder {
+    #[allow(clippy::too_many_arguments)]
     pub unsafe fn new(
         output_path: &str,
         vcodec_name: &str,
@@ -273,6 +287,7 @@ impl FFmpegEncoder {
         webp_quality: f64,
         webp_lossless: bool,
         webp_loop_count: i32,
+        chroma_444: bool,
     ) -> Result<Self, String> {
         let c_output_path = CString::new(output_path).map_err(|_| "Invalid path")?;
         let c_vcodec_name = CString::new(vcodec_name).map_err(|_| "Invalid codec name")?;
@@ -413,6 +428,12 @@ impl FFmpegEncoder {
             }
         } else if want_alpha {
             &[AV_PIX_FMT_YUVA420P, AV_PIX_FMT_YUVA422P, AV_PIX_FMT_YUVA444P]
+        } else if chroma_444 && colorspace != 3 {
+            if colorspace == 1 || colorspace == 2 {
+                &[AV_PIX_FMT_YUV444P10LE, AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_YUV420P]
+            } else {
+                &[AV_PIX_FMT_YUV444P, AV_PIX_FMT_YUV420P]
+            }
         } else if colorspace == 1 || colorspace == 2 {
             if vcodec_name.contains("nvenc") || vcodec_name.contains("amf") || vcodec_name.contains("qsv") {
                 &[AV_PIX_FMT_P010LE, AV_PIX_FMT_YUV420P10LE, AV_PIX_FMT_NV12, AV_PIX_FMT_YUV420P]
@@ -477,6 +498,16 @@ impl FFmpegEncoder {
             return Err(format!(
                 "GIF encoder negotiated unsupported pixel format {} (need PAL8/RGB8/BGR8)",
                 dst_fmt
+            ));
+        }
+        // Odd resolution guard: 4:2:0 subsampling cannot encode odd width/height.
+        if !is_gif && !is_webp && is_420_pix_fmt(dst_fmt) && (width % 2 != 0 || height % 2 != 0) {
+            free_codec_stats_in(codec_ctx);
+            avcodec_free_context(&mut codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err(format!(
+                "4:2:0 pixel format requires even dimensions, got {}x{}; use even width/height or select 4:4:4 chroma subsampling",
+                width, height
             ));
         }
         (*codec_ctx).pix_fmt = dst_fmt;
@@ -720,6 +751,24 @@ impl FFmpegEncoder {
                     (*codec_ctx).rc_max_rate = 0;
                 }
                 av_opt_set((*codec_ctx).priv_data, CString::new("crf").unwrap().as_ptr(), CString::new(crf_str.clone()).unwrap().as_ptr(), 0);
+                // Explicit lossless opt-in for CRF 0 (x264 handles crf=0 natively).
+                if quality.round() <= 0.0 {
+                    if vcodec_name.contains("libx265") {
+                        av_opt_set(
+                            (*codec_ctx).priv_data,
+                            CString::new("x265-params").unwrap().as_ptr(),
+                            CString::new("lossless=1").unwrap().as_ptr(),
+                            0,
+                        );
+                    } else if vcodec_name.contains("libaom") {
+                        av_opt_set(
+                            (*codec_ctx).priv_data,
+                            CString::new("lossless").unwrap().as_ptr(),
+                            CString::new("1").unwrap().as_ptr(),
+                            0,
+                        );
+                    }
+                }
             } else { // Constrained Quality: CRF with bitrate ceiling
                 (*codec_ctx).bit_rate = bitrate;
                 (*codec_ctx).rc_max_rate = max_bitrate;
@@ -1505,6 +1554,360 @@ impl FFmpegEncoder {
         })
     }
 
+    /// Open a dedicated audio-only encoder/muxer (FLAC, Opus, or Ogg Opus).
+    pub unsafe fn new_audio_only(
+        output_path: &str,
+        audio_codec_name: &str,
+        container_choice: i32,
+        sample_rate: i32,
+        channels: i32,
+        audio_bitrate: i32,
+    ) -> Result<Self, String> {
+        let c_output_path = CString::new(output_path).map_err(|_| "Invalid path")?;
+        let c_audio_codec_name =
+            CString::new(audio_codec_name).map_err(|_| "Invalid audio codec name")?;
+        if sample_rate <= 0 || channels <= 0 {
+            return Err(format!(
+                "Invalid audio parameters: {} Hz, {} ch",
+                sample_rate, channels
+            ));
+        }
+
+        install_ffmpeg_log_callback();
+
+        let c_format_name: Option<CString> = match container_choice {
+            10 => Some(CString::new("flac").unwrap()),
+            11 => Some(CString::new("opus").unwrap()),
+            12 => Some(CString::new("ogg").unwrap()),
+            _ => None,
+        };
+
+        let mut fmt_ctx: *mut AVFormatContext = ptr::null_mut();
+        let alloc_res = avformat_alloc_output_context2(
+            &mut fmt_ctx,
+            ptr::null_mut(),
+            c_format_name
+                .as_ref()
+                .map(|s| s.as_ptr())
+                .unwrap_or(ptr::null()),
+            c_output_path.as_ptr(),
+        );
+        if alloc_res < 0 || fmt_ctx.is_null() {
+            return Err("Failed to allocate audio output context".into());
+        }
+
+        let audio_codec = avcodec_find_encoder_by_name(c_audio_codec_name.as_ptr());
+        if audio_codec.is_null() {
+            avformat_free_context(fmt_ctx);
+            return Err(format!("Audio codec '{}' not found", audio_codec_name));
+        }
+
+        if let Err(e) =
+            check_codec_supported_in_output(fmt_ctx, audio_codec, audio_codec_name, true)
+        {
+            avformat_free_context(fmt_ctx);
+            return Err(e);
+        }
+
+        let audio_stream = avformat_new_stream(fmt_ctx, audio_codec);
+        if audio_stream.is_null() {
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to create audio stream".into());
+        }
+        (*audio_stream).id = ((*fmt_ctx).nb_streams - 1) as i32;
+
+        let mut audio_codec_ctx = avcodec_alloc_context3(audio_codec);
+        if audio_codec_ctx.is_null() {
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to allocate audio codec context".into());
+        }
+
+        let mut sample_fmt = AV_SAMPLE_FMT_FLTP;
+        let mut sample_fmt_list: *const c_void = ptr::null();
+        let mut sample_fmt_count: i32 = 0;
+        if avcodec_get_supported_config(
+            ptr::null(),
+            audio_codec,
+            AV_CODEC_CONFIG_SAMPLE_FORMAT,
+            0,
+            &mut sample_fmt_list,
+            &mut sample_fmt_count,
+        ) >= 0
+            && !sample_fmt_list.is_null()
+            && sample_fmt_count > 0
+        {
+            let formats = sample_fmt_list as *const AVSampleFormat;
+            let mut found_fltp = false;
+            for i in 0..sample_fmt_count as usize {
+                if *formats.add(i) == AV_SAMPLE_FMT_FLTP {
+                    found_fltp = true;
+                    break;
+                }
+            }
+            sample_fmt = if found_fltp { AV_SAMPLE_FMT_FLTP } else { *formats };
+        }
+
+        let mut target_sample_rate = sample_rate;
+        let mut rate_list: *const c_void = ptr::null();
+        let mut rate_count: i32 = 0;
+        if avcodec_get_supported_config(
+            ptr::null(),
+            audio_codec,
+            AV_CODEC_CONFIG_SAMPLE_RATE,
+            0,
+            &mut rate_list,
+            &mut rate_count,
+        ) >= 0
+            && !rate_list.is_null()
+            && rate_count > 0
+        {
+            let rates = rate_list as *const i32;
+            let mut best_rate = 0;
+            for i in 0..rate_count as usize {
+                let rate = *rates.add(i);
+                if rate == sample_rate {
+                    best_rate = rate;
+                    break;
+                }
+                if best_rate == 0 || rate == 48000 {
+                    best_rate = rate;
+                }
+            }
+            if best_rate != 0 {
+                target_sample_rate = best_rate;
+            }
+        }
+
+        (*audio_codec_ctx).sample_fmt = sample_fmt;
+        (*audio_codec_ctx).sample_rate = target_sample_rate;
+        (*audio_codec_ctx).time_base = AVRational {
+            num: 1,
+            den: target_sample_rate,
+        };
+
+        let mut requested_layout: AVChannelLayout = core::mem::zeroed();
+        av_channel_layout_default(&mut requested_layout, channels);
+        let mut layout_list: *const c_void = ptr::null();
+        let mut layout_count: i32 = 0;
+        let mut chosen_layout: AVChannelLayout = core::mem::zeroed();
+        if avcodec_get_supported_config(
+            ptr::null(),
+            audio_codec,
+            AV_CODEC_CONFIG_CHANNEL_LAYOUT,
+            0,
+            &mut layout_list,
+            &mut layout_count,
+        ) >= 0
+            && !layout_list.is_null()
+            && layout_count > 0
+        {
+            let layouts = layout_list as *const AVChannelLayout;
+            let mut exact = false;
+            for i in 0..layout_count as usize {
+                if av_channel_layout_compare(&requested_layout, layouts.add(i)) == 0 {
+                    av_channel_layout_copy(&mut chosen_layout, layouts.add(i));
+                    exact = true;
+                    break;
+                }
+            }
+            if !exact {
+                let mut best: *const AVChannelLayout = ptr::null();
+                for i in 0..layout_count as usize {
+                    let candidate = layouts.add(i);
+                    let nb = (*candidate).nb_channels;
+                    if nb <= channels && (best.is_null() || nb > (*best).nb_channels) {
+                        best = candidate;
+                    }
+                }
+                if best.is_null() {
+                    best = layouts;
+                    for i in 1..layout_count as usize {
+                        if (*layouts.add(i)).nb_channels < (*best).nb_channels {
+                            best = layouts.add(i);
+                        }
+                    }
+                }
+                av_channel_layout_copy(&mut chosen_layout, best);
+            }
+        } else {
+            av_channel_layout_copy(&mut chosen_layout, &requested_layout);
+        }
+        av_channel_layout_uninit(&mut requested_layout);
+
+        av_channel_layout_uninit(&mut (*audio_codec_ctx).ch_layout);
+        (*audio_codec_ctx).ch_layout = chosen_layout;
+        let audio_out_channels = (*audio_codec_ctx).ch_layout.nb_channels;
+        (*audio_codec_ctx).bit_rate = audio_bitrate as i64;
+
+        if audio_out_channels <= 0
+            || av_channel_layout_check(&(*audio_codec_ctx).ch_layout) == 0
+        {
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err(format!(
+                "Failed to negotiate audio channel layout for '{}' ({} input channels)",
+                audio_codec_name, channels
+            ));
+        }
+
+        if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_GLOBALHEADER) != 0 {
+            (*audio_codec_ctx).flags |= AV_CODEC_FLAG_GLOBAL_HEADER as i32;
+        }
+        if ((*audio_codec).capabilities as u32 & AV_CODEC_CAP_EXPERIMENTAL) != 0 {
+            (*audio_codec_ctx).strict_std_compliance = FF_COMPLIANCE_EXPERIMENTAL;
+        }
+
+        let err = avcodec_open2(audio_codec_ctx, audio_codec, ptr::null_mut());
+        if err < 0 {
+            let msg = format!(
+                "Failed to open audio codec '{}': {} ({})",
+                audio_codec_name,
+                av_error_string(err),
+                err
+            );
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err(msg);
+        }
+
+        if avcodec_parameters_from_context((*audio_stream).codecpar, audio_codec_ctx) < 0 {
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to copy audio codec parameters".into());
+        }
+
+        let mut swr_ctx: *mut SwrContext = ptr::null_mut();
+        let mut in_ch_layout: AVChannelLayout = core::mem::zeroed();
+        av_channel_layout_default(&mut in_ch_layout, channels);
+        let mut out_ch_layout: AVChannelLayout = core::mem::zeroed();
+        av_channel_layout_copy(&mut out_ch_layout, &(*audio_codec_ctx).ch_layout);
+        let swr_err = swr_alloc_set_opts2(
+            &mut swr_ctx,
+            &out_ch_layout,
+            sample_fmt,
+            target_sample_rate,
+            &in_ch_layout,
+            AV_SAMPLE_FMT_FLTP,
+            sample_rate,
+            0,
+            ptr::null_mut(),
+        );
+        av_channel_layout_uninit(&mut in_ch_layout);
+        av_channel_layout_uninit(&mut out_ch_layout);
+        if swr_err < 0 || swr_ctx.is_null() || swr_init(swr_ctx) < 0 {
+            if !swr_ctx.is_null() {
+                swr_free(&mut swr_ctx);
+            }
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to initialize audio resampler".into());
+        }
+
+        let audio_frame_size = if (*audio_codec_ctx).frame_size > 0 {
+            (*audio_codec_ctx).frame_size as usize
+        } else {
+            1024
+        };
+
+        let mut audio_frame = av_frame_alloc();
+        if audio_frame.is_null() {
+            swr_free(&mut swr_ctx);
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to allocate audio frame".into());
+        }
+        (*audio_frame).format = sample_fmt;
+        (*audio_frame).nb_samples = audio_frame_size as i32;
+        av_channel_layout_copy(&mut (*audio_frame).ch_layout, &(*audio_codec_ctx).ch_layout);
+        if av_frame_get_buffer(audio_frame, 0) < 0 {
+            av_frame_free(&mut audio_frame);
+            swr_free(&mut swr_ctx);
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to allocate audio frame buffer".into());
+        }
+
+        let mut pkt = av_packet_alloc();
+        if pkt.is_null() {
+            av_frame_free(&mut audio_frame);
+            swr_free(&mut swr_ctx);
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to allocate audio packet".into());
+        }
+
+        if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0
+            && avio_open(&mut (*fmt_ctx).pb, c_output_path.as_ptr(), AVIO_FLAG_WRITE as i32) < 0
+        {
+            av_packet_free(&mut pkt);
+            av_frame_free(&mut audio_frame);
+            swr_free(&mut swr_ctx);
+            avcodec_free_context(&mut audio_codec_ctx);
+            avformat_free_context(fmt_ctx);
+            return Err("Failed to open output audio file".into());
+        }
+
+        (*audio_stream).time_base = (*audio_codec_ctx).time_base;
+        let write_header_res = avformat_write_header(fmt_ctx, ptr::null_mut());
+        if write_header_res < 0 {
+            let oformat_name = output_format_name(fmt_ctx);
+            av_packet_free(&mut pkt);
+            av_frame_free(&mut audio_frame);
+            swr_free(&mut swr_ctx);
+            avcodec_free_context(&mut audio_codec_ctx);
+            if ((*(*fmt_ctx).oformat).flags as u32 & AVFMT_NOFILE) == 0 {
+                avio_closep(&mut (*fmt_ctx).pb);
+            }
+            avformat_free_context(fmt_ctx);
+            return Err(format!(
+                "Failed to write header of '{}' container: {} ({})",
+                oformat_name,
+                av_error_string(write_header_res),
+                write_header_res
+            ));
+        }
+
+        crate::log_debug!(
+            "Audio-only encoder '{}' opened into '{}': {}ch/{}Hz -> {}ch/{}Hz bitrate={}",
+            audio_codec_name,
+            output_format_name(fmt_ctx),
+            channels,
+            sample_rate,
+            audio_out_channels,
+            target_sample_rate,
+            audio_bitrate
+        );
+
+        Ok(Self {
+            fmt_ctx,
+            codec_ctx: ptr::null_mut(),
+            stream: ptr::null_mut(),
+            sws_ctx: ptr::null_mut(),
+            frame: ptr::null_mut(),
+            pkt,
+            video_pts: 0,
+            colorspace: 0,
+            temp_bgra64: Vec::new(),
+
+            audio_codec_ctx,
+            audio_stream,
+            swr_ctx,
+            audio_frame,
+            audio_pts: 0,
+            audio_out_channels,
+            audio_in_sample_rate: sample_rate,
+            audio_buffer: vec![Vec::new(); audio_out_channels as usize],
+            audio_sample_fmt: sample_fmt,
+            audio_frame_size,
+            has_audio: true,
+            is_gif: false,
+            gif_quantizer: None,
+            gif_max_colors: 255,
+            gif_dither: 0,
+            gif_staging: Vec::new(),
+        })
+    }
+
     /// Drain all currently available packets from `codec_ctx` to the muxer.
     /// EAGAIN/EOF are success; any other receive error is reported.
     unsafe fn drain_packets(
@@ -2157,6 +2560,7 @@ mod tests {
                 80.0,
                 false,
                 0,
+                false,
             )
             .expect("ProRes encoder should open");
 
@@ -2238,6 +2642,7 @@ mod tests {
                 80.0,
                 false,
                 0,
+                false,
             )
             .expect("GIF encoder should open");
 
@@ -2276,7 +2681,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "gif", 32, 32, 25, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
                 128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 1, 0.0, "", 0, None,
-                false, 32, 0, 0, 80.0, false, 0,
+                false, 32, 0, 0, 80.0, false, 0, false,
             )
             .expect("GIF encoder should open");
 
@@ -2453,7 +2858,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "gif", 32, 32, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
                 128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 5, 0.0, "", 0, None,
-                false, 32, 0, 0, 80.0, false, 0,
+                false, 32, 0, 0, 80.0, false, 0, false,
             )
             .expect("GIF encoder should open");
 
@@ -2489,7 +2894,7 @@ mod tests {
             let mut enc = FFmpegEncoder::new(
                 path, "libwebp_anim", 32, 32, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 0, 0,
                 128_000, 33, -1, -1, -1, 0, 4, 0, 0, true, true, 2, 0, 6, 0.0, "", 0, None,
-                false, 32, 0, 0, 80.0, false, 0,
+                false, 32, 0, 0, 80.0, false, 0, false,
             )
             .expect("WebP encoder should open");
 
@@ -2513,6 +2918,81 @@ mod tests {
                 (1966..=2034).contains(&total),
                 "WebP ANMF durations sum to {total} ms, expected 2000 ms (60 frames @ 30 fps)"
             );
+        }
+    }
+
+    #[test]
+    fn is_420_pix_fmt_classifies_subsampling() {
+        assert!(is_420_pix_fmt(AV_PIX_FMT_YUV420P));
+        assert!(is_420_pix_fmt(AV_PIX_FMT_YUV420P10LE));
+        assert!(is_420_pix_fmt(AV_PIX_FMT_NV12));
+        assert!(is_420_pix_fmt(AV_PIX_FMT_P010LE));
+        assert!(is_420_pix_fmt(AV_PIX_FMT_YUVA420P));
+        assert!(!is_420_pix_fmt(AV_PIX_FMT_YUV444P));
+        assert!(!is_420_pix_fmt(AV_PIX_FMT_YUV444P10LE));
+        assert!(!is_420_pix_fmt(AV_PIX_FMT_PAL8));
+        assert!(!is_420_pix_fmt(AV_PIX_FMT_BGRA));
+    }
+
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn h264_444_lossless_export_with_real_ffmpeg() {
+        unsafe {
+            let out = std::env::temp_dir().join(format!("nukeav_h264_444_{}.mp4", std::process::id()));
+            let path = out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new(
+                path, "libx264", 65, 49, 30, 1, 1, 1, 0, 0.0, false, "aac", 48000, 2, 1, 0,
+                128_000, 33, -1, -1, -1, 0, 0, 0, 0, true, true, 0, 0, 1, 0.0, "", 0, None,
+                false, 256, 0, 0, 80.0, false, 0, true,
+            )
+            .expect("libx264 4:4:4 lossless should open even for odd dimensions");
+            let frame: Vec<u8> = (0..65 * 49)
+                .flat_map(|i| {
+                    let v = (i % 251) as u8;
+                    [v, v.wrapping_mul(3), v.wrapping_mul(7), 255]
+                })
+                .collect();
+            for _ in 0..4 {
+                enc.encode_frame(Some((&frame, 65 * 4)), None).expect("encode 4:4:4 frame");
+            }
+            enc.finish().expect("finish 4:4:4 lossless MP4");
+            let size = std::fs::metadata(&out).expect("output exists").len();
+            let _ = std::fs::remove_file(&out);
+            assert!(size > 200, "4:4:4 lossless MP4 too small: {size}");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a real FFmpeg build (no SKIP_FFMPEG_BUILD)"]
+    fn audio_only_flac_and_opus_export_with_real_ffmpeg() {
+        unsafe {
+            let samples: Vec<Vec<f32>> = (0..2)
+                .map(|_| {
+                    (0..24_000)
+                        .map(|i| (i as f32 * 440.0 * 2.0 * std::f32::consts::PI / 48_000.0).sin() * 0.25)
+                        .collect()
+                })
+                .collect();
+
+            let flac_out = std::env::temp_dir().join(format!("nukeav_audio_{}.flac", std::process::id()));
+            let flac_path = flac_out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new_audio_only(flac_path, "flac", 10, 48_000, 2, 192_000)
+                .expect("FLAC audio-only encoder should open");
+            enc.encode_frame(None, Some(&samples)).expect("encode FLAC audio");
+            enc.finish().expect("finish FLAC");
+            let flac_bytes = std::fs::read(&flac_out).expect("FLAC output exists");
+            let _ = std::fs::remove_file(&flac_out);
+            assert!(flac_bytes.starts_with(b"fLaC"), "invalid FLAC header");
+
+            let opus_out = std::env::temp_dir().join(format!("nukeav_audio_{}.opus", std::process::id()));
+            let opus_path = opus_out.to_str().expect("temp path is UTF-8");
+            let mut enc = FFmpegEncoder::new_audio_only(opus_path, "opus", 11, 48_000, 2, 128_000)
+                .expect("Opus audio-only encoder should open");
+            enc.encode_frame(None, Some(&samples)).expect("encode Opus audio");
+            enc.finish().expect("finish Opus");
+            let opus_bytes = std::fs::read(&opus_out).expect("Opus output exists");
+            let _ = std::fs::remove_file(&opus_out);
+            assert!(opus_bytes.starts_with(b"OggS"), "invalid Opus/Ogg header");
         }
     }
 }

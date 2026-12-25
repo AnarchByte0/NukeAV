@@ -11,8 +11,50 @@ const FOURCC_HEVC: u32 = u32::from_be_bytes(*b"NukV");
 const FOURCC_GIF: u32 = u32::from_be_bytes(*b"NukG");
 const FOURCC_WEBP: u32 = u32::from_be_bytes(*b"NukW");
 const FOURCC_PRORES: u32 = u32::from_be_bytes(*b"NukP");
+const FOURCC_AUDIO: u32 = u32::from_be_bytes(*b"NukS");
 const MULTIPASS_SOFTWARE_PASSES: i32 = 2;
 const MULTIPASS_HARDWARE_PASSES: i32 = 1;
+
+/// Choose ordered video encoder candidates. Selecting 4:4:4 chroma or lossless
+/// CRF 0 forces software encoders that support those modes.
+pub(crate) fn select_vcodec_candidates(
+    codec_choice: i32,
+    encoder_choice: i32,
+    chroma_444: bool,
+    lossless_crf0: bool,
+) -> &'static [&'static str] {
+    if chroma_444 || lossless_crf0 {
+        match codec_choice {
+            0 => return &["libaom-av1"],
+            3 => return &["libx264"],
+            4 => return &["libx265"],
+            _ => {}
+        }
+    }
+    match (codec_choice, encoder_choice) {
+        (0, 0) => &["av1_nvenc", "av1_amf", "av1_qsv", "libsvtav1", "libaom-av1"],
+        (0, 1) => &["libsvtav1", "libaom-av1"],
+        (0, 2) => &["av1_nvenc"],
+        (0, 3) => &["av1_amf"],
+        (0, 4) => &["av1_qsv"],
+        (1, _) => &["libvpx-vp9"],
+        (2, _) => &["libvpx"],
+        (3, 0) => &["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox", "libx264"],
+        (3, 1) => &["libx264"],
+        (3, 2) => &["h264_nvenc"],
+        (3, 3) => &["h264_amf"],
+        (3, 4) => &["h264_qsv"],
+        (4, 0) => &["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox", "libx265"],
+        (4, 1) => &["libx265"],
+        (4, 2) => &["hevc_nvenc"],
+        (4, 3) => &["hevc_amf"],
+        (4, 4) => &["hevc_qsv"],
+        (5, _) => &["gif"],
+        (6, _) => &["libwebp_anim"],
+        (7, _) => &["prores_ks"],
+        _ => &["libaom-av1"],
+    }
+}
 
 /// Adobe reports channel *layout* types (1 = mono, 2 = stereo, 3 = 5.1),
 /// not the physical channel count.
@@ -235,18 +277,21 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             );
                         }
                         
-                        // 2. Init Renderer
+                        // 2. Init Renderer (skipped for dedicated audio-only exporter)
+                        let is_audio_only = export_rec.fileType == FOURCC_AUDIO;
                         let mut video_render_id: csSDK_uint32 = 0;
                         let mut video_renderer_ready = false;
-                        if let Some(make_renderer) = render_suite.MakeVideoRenderer {
-                            let err = make_renderer(export_rec.exporterPluginID, &mut video_render_id, ticks_per_frame);
-                            log_debug(&format!("MakeVideoRenderer result: {}, render_id: {}", err, video_render_id));
-                            if err == 0 {
-                                video_renderer_ready = true;
+                        if !is_audio_only {
+                            if let Some(make_renderer) = render_suite.MakeVideoRenderer {
+                                let err = make_renderer(export_rec.exporterPluginID, &mut video_render_id, ticks_per_frame);
+                                log_debug(&format!("MakeVideoRenderer result: {}, render_id: {}", err, video_render_id));
+                                if err == 0 {
+                                    video_renderer_ready = true;
+                                }
                             }
-                        }
-                        if !video_renderer_ready {
-                            export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
+                            if !video_renderer_ready {
+                                export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
+                            }
                         }
                         
                         // 3. Acquire File Suite & PPix Suite
@@ -301,6 +346,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             let mut tier = -1;
                             let mut colorspace = 0;
                             let mut include_alpha = false;
+                            let mut chroma_444 = false;
                             let mut gif_max_colors = 256;
                             let mut gif_dither = 0;
                             let mut gif_loop_count = 0;
@@ -367,6 +413,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                 multiplexer_choice = get_int_param(param_suite, pid, 0, b"ADBEExporterMultiplexerDropdown\0", multiplexer_choice);
                                 colorspace = get_int_param(param_suite, pid, 0, b"NukeVideoColorSpace\0", colorspace);
                                 include_alpha = get_int_param(param_suite, pid, 0, b"NukeIncludeAlpha\0", if include_alpha { 1 } else { 0 }) != 0;
+                                chroma_444 = get_int_param(param_suite, pid, 0, b"NukeChromaSubsampling\0", 0) == 1;
                                 gif_max_colors = get_int_param(param_suite, pid, 0, b"NukeGifMaxColors\0", gif_max_colors).clamp(2, 256);
                                 gif_dither = get_int_param(param_suite, pid, 0, b"NukeGifDither\0", gif_dither).clamp(0, 3);
                                 gif_loop_count = get_int_param(param_suite, pid, 0, b"NukeGifLoop\0", gif_loop_count).clamp(0, 65535);
@@ -449,38 +496,13 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                             
                             log_debug(&format!("params: codec: {}, enc: {}, size: {}x{}, br: {}, sr: {}, ch: {}, container: {}", codec_choice, encoder_choice, width, height, target_bitrate, sample_rate, channels, container_choice));
                             
-                             // Ordered candidate list for hardware/software fallback.
-                             // `avcodec_find_encoder_by_name` only checks compiled-in codecs,
-                             // so `Auto` must actually probe initialization in priority order.
-                             let vcodec_candidates: &[&str] = match (codec_choice, encoder_choice) {
-                                 (0, 0) => &["av1_nvenc", "av1_amf", "av1_qsv", "libsvtav1", "libaom-av1"],
-                                 (0, 1) => &["libsvtav1", "libaom-av1"], // CPU (SVT fast, libaom fallback)
-                                 (0, 2) => &["av1_nvenc"],  // Nvidia
-                                 (0, 3) => &["av1_amf"],    // AMD
-                                 (0, 4) => &["av1_qsv"],    // Intel
-                                 // No vp9_nvenc/vp9_qsv encoders are built (not in
-                                 // minimal_flags); hardware choices fall back to CPU.
-                                 (1, 0) => &["libvpx-vp9"],
-                                 (1, 1) => &["libvpx-vp9"], // CPU
-                                 (1, 2) => &["libvpx-vp9"], // Nvidia (fallback to CPU: no vp9_nvenc built)
-                                 (1, 3) => &["libvpx-vp9"], // AMD (fallback to CPU if AMF VP9 is unavailable)
-                                 (1, 4) => &["libvpx-vp9"], // Intel (fallback to CPU: vp9_qsv not built)
-                                 (2, _) => &["libvpx"],     // VP8
-                                 (3, 0) => &["h264_nvenc", "h264_amf", "h264_qsv", "h264_videotoolbox", "libx264"],
-                                 (3, 1) => &["libx264"], // CPU
-                                 (3, 2) => &["h264_nvenc"],
-                                 (3, 3) => &["h264_amf"],
-                                 (3, 4) => &["h264_qsv"],
-                                 (4, 0) => &["hevc_nvenc", "hevc_amf", "hevc_qsv", "hevc_videotoolbox", "libx265"],
-                                 (4, 1) => &["libx265"], // CPU
-                                 (4, 2) => &["hevc_nvenc"],
-                                 (4, 3) => &["hevc_amf"],
-                                 (4, 4) => &["hevc_qsv"],
-                                 (5, _) => &["gif"],
-                                 (6, _) => &["libwebp_anim"],
-                                 (7, _) => &["prores_ks"],
-                                 _ => &["libaom-av1"],
-                             };
+                            let lossless_crf0 = encoder_bitrate_mode == 1 && quality.round() <= 0.0;
+                            let vcodec_candidates = select_vcodec_candidates(
+                                codec_choice,
+                                encoder_choice,
+                                chroma_444,
+                                lossless_crf0,
+                            );
 
                             // Multiplexer dropdown: 0=MP4 (container choice as-is),
                             // 1=3GPP (3gp muxer for MP4-family containers, sentinel 8),
@@ -590,8 +612,86 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                     get_path(export_rec.fileObject, &mut path_len, utf16_path.as_mut_ptr());
                                     
                                     let os_string = crate::utils::get_utf16_string(utf16_path.as_ptr());
-                                     if true {
-                                         let output_path = os_string;
+                                    if is_audio_only {
+                                        let output_path = os_string;
+                                        let audio_only_codec = match container_choice {
+                                            11 | 12 => "opus",
+                                            _ => "flac",
+                                        };
+                                        if !audio_render_initialized {
+                                            crate::log_debug!("Audio-only export failed: audio renderer was not initialized");
+                                            export_error = Some(PrExportReturnValue_exportReturn_ErrAudioEncoderConfiguration as prMALError);
+                                        } else {
+                                            match crate::exporter::ffmpeg::FFmpegEncoder::new_audio_only(
+                                                &output_path,
+                                                audio_only_codec,
+                                                container_choice,
+                                                sample_rate as i32,
+                                                channels,
+                                                audio_bitrate,
+                                            ) {
+                                                Ok(mut encoder) => {
+                                                    let total_audio_samples = (((export_rec.endTime - export_rec.startTime).max(0) as f64
+                                                        / TICKS_PER_SEC as f64)
+                                                        * sample_rate)
+                                                        .round() as u64;
+                                                    let mut samples_done = 0u64;
+                                                    let audio_suite = &*(audio_suite_ptr as *const PrSDKSequenceAudioSuite);
+                                                    let progress_suite = if !progress_suite_ptr.is_null() {
+                                                        Some(&*(progress_suite_ptr as *const PrSDKExportProgressSuite))
+                                                    } else {
+                                                        None
+                                                    };
+                                                    const CHUNK: u64 = 4096;
+                                                    while samples_done < total_audio_samples
+                                                        && export_error.is_none()
+                                                        && !aborted_flag
+                                                    {
+                                                        let to_read = CHUNK.min(total_audio_samples - samples_done) as usize;
+                                                        let mut channel_buffers = vec![vec![0.0f32; to_read]; channels as usize];
+                                                        let mut channel_ptrs: Vec<*mut f32> = channel_buffers.iter_mut().map(|b| b.as_mut_ptr()).collect();
+                                                        if let Some(get_audio) = audio_suite.GetAudio {
+                                                            let err = get_audio(audio_render_id, to_read as csSDK_uint32, channel_ptrs.as_mut_ptr(), 0);
+                                                            if err != 0 {
+                                                                crate::log_debug!("Audio-only GetAudio returned {}", err);
+                                                                export_error = Some(PrExportReturnValue_exportReturn_InternalError as prMALError);
+                                                                break;
+                                                            }
+                                                        }
+                                                        if let Err(e) = encoder.encode_frame(None, Some(&channel_buffers)) {
+                                                            crate::log_debug!("Audio-only encode error: {}", e);
+                                                            export_error = Some(PrExportReturnValue_exportReturn_ErrAudioEncoderConfiguration as prMALError);
+                                                            break;
+                                                        }
+                                                        samples_done += to_read as u64;
+                                                        if let Some(suite) = progress_suite
+                                                            && let Some(update_percent) = suite.UpdateProgressPercent
+                                                        {
+                                                            let frac = if total_audio_samples > 0 {
+                                                                (samples_done as f32 / total_audio_samples as f32).clamp(0.0, 1.0)
+                                                            } else {
+                                                                1.0
+                                                            };
+                                                            if update_percent(export_rec.exporterPluginID, frac)
+                                                                == PrExportReturnValue_exportReturn_Abort as prSuiteError
+                                                            {
+                                                                aborted_flag = true;
+                                                            }
+                                                        }
+                                                    }
+                                                    if let Err(e) = encoder.finish() {
+                                                        crate::log_debug!("Audio-only finish error: {}", e);
+                                                        export_error = Some(PrExportReturnValue_exportReturn_ErrAudioEncoderConfiguration as prMALError);
+                                                    }
+                                                }
+                                                Err(e) => {
+                                                    crate::log_debug!("FFmpegEncoder::new_audio_only failed: {}", e);
+                                                    export_error = Some(PrExportReturnValue_exportReturn_ErrAudioEncoderConfiguration as prMALError);
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let output_path = os_string;
                                          log_debug(&format!("output_path: {}", output_path));
                                         
                                         let mut selected_vcodec: Option<&str> = None;
@@ -662,6 +762,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                         webp_quality,
                                                         webp_lossless,
                                                         webp_loop_count,
+                                                        chroma_444,
                                                     ) {
                                                         Ok(enc) => {
                                                             selected_vcodec = Some(candidate);
@@ -725,6 +826,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                     webp_quality,
                                                     webp_lossless,
                                                     webp_loop_count,
+                                                    chroma_444,
                                                 );
                                             }
 
@@ -1164,5 +1266,18 @@ mod tests {
         // Larger file -> proportionally larger bitrate.
         let big = target_file_size_bitrate(50.0, 60.0, 128_000.0);
         assert!(big > bps);
+    }
+
+    #[test]
+    fn chroma_444_and_crf0_force_software_encoders() {
+        assert_eq!(super::select_vcodec_candidates(3, 0, true, false), &["libx264"]);
+        assert_eq!(super::select_vcodec_candidates(4, 0, true, false), &["libx265"]);
+        assert_eq!(super::select_vcodec_candidates(0, 0, true, false), &["libaom-av1"]);
+        assert_eq!(super::select_vcodec_candidates(3, 2, false, true), &["libx264"]);
+        assert_eq!(super::select_vcodec_candidates(4, 2, false, true), &["libx265"]);
+        assert_eq!(super::select_vcodec_candidates(0, 2, false, true), &["libaom-av1"]);
+        // Standard 4:2:0 mode preserves hardware-first priority.
+        assert_eq!(super::select_vcodec_candidates(3, 0, false, false)[0], "h264_nvenc");
+        assert_eq!(super::select_vcodec_candidates(0, 0, false, false)[0], "av1_nvenc");
     }
 }

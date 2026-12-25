@@ -14,9 +14,9 @@ The comparison columns below reflect the public product pages of
 | :--- | :--- | :--- | :--- |
 | ProRes export (422 LT/HQ, 4444, XQ) | Yes (`prores_ks`, 6 profiles, MOV, shipped in `v5.1.3+`) | AfterCodecs: yes (8 profiles) | Done (4444 alpha planned) |
 | HAP export (HAP, HAP Q, alpha) | Import only | AfterCodecs: yes (4 codecs) | Planned |
-| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB & CRF 0 lossless | No (4:2:0 only) | AfterCodecs: yes | Planned (`v5.2.0` target) |
-| Audio-only export (`.flac` / `.opus` / `.ogg`) | Import only | AfterCodecs: yes | Planned (`v5.2.0` target) |
-| Odd resolution guard (`4:2:0`) | No | Handled | Planned (`v5.2.0` target) |
+| 4:2:2 / 4:4:4 H.264/H.265, x264 RGB & CRF 0 lossless | 4:4:4 + CRF 0 lossless (`libx264`/`libx265`/`libaom-av1`, `v5.2.0`) | AfterCodecs: yes | Done (4:2:2 / RGB planned) |
+| Audio-only export (`.flac` / `.opus` / `.ogg`) | Yes (`NukS`, `v5.2.0`) | AfterCodecs: yes | Done |
+| Odd resolution guard (`4:2:0`) | Yes (validation + encoder guard, `v5.2.0`) | Handled | Done |
 | Multi-render markers (batch export per marker) | No | AfterCodecs: yes | Researching |
 | Export each audio track as its own file | No | AfterCodecs: yes | Researching |
 | macOS signing / notarization | Manual `xattr` de-quarantine | Commercial signed builds | Help wanted |
@@ -47,11 +47,11 @@ SVT-AV1 / libaom / libvpx - codecs neither paid alternative exports.
   `prores_export_roundtrip_with_real_ffmpeg` encodes two frames and probes
   the MOV (`codec_id == AV_CODEC_ID_PRORES`).
 
-#### 2. `v5.2.0` quick wins (zero new dependencies)
-- **4:4:4 + `CRF 0` lossless:** support lossless / 4:4:4 mode for H.264, HEVC, and AV1 software encoders.
-- **Odd resolution guard (`4:2:0`):** clearly warn or round/validate odd width/height before opening `4:2:0` encoders.
-- **Audio-only export (`.flac` / `.opus` / `.ogg`):** expose a dedicated audio-only export path using the already bundled FFmpeg encoders.
-- **Effort:** S-M
+#### 2. `v5.2.0` quick wins (zero new dependencies) - Done
+- **4:4:4 + `CRF 0` lossless:** implemented for H.264 (`libx264`), HEVC (`libx265`), and AV1 (`libaom-av1`).
+- **Odd resolution guard (`4:2:0`):** enforced in `exSelValidateOutputSettings` and `FFmpegEncoder::new`.
+- **Audio-only export (`.flac` / `.opus` / `.ogg`):** added dedicated `Audio Only (Nuke)` (`NukS`) exporter.
+- **Issue templates & CI smoke tests:** added `.github/ISSUE_TEMPLATE/` and real-FFmpeg ignored smoke tests in `rust.yml`.
 
 #### 2. HAP export
 - **Why:** HAP is the standard for fast playback of high-resolution

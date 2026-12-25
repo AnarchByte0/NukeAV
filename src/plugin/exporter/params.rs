@@ -10,7 +10,14 @@ use crate::*;
 /// stay interpretable; legacy values outside the offered set are coerced
 /// to `default_container` in `rebuild_dropdowns`.
 pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)] {
-    if file_type == u32::from_be_bytes(*b"NukP") {
+    if file_type == u32::from_be_bytes(*b"NukS") {
+        // Dedicated audio-only exporter: lossless FLAC and Opus/Ogg.
+        &[
+            (10, "FLAC Audio (.flac)"),
+            (11, "Opus Audio (.opus)"),
+            (12, "Ogg Opus (.ogg)"),
+        ]
+    } else if file_type == u32::from_be_bytes(*b"NukP") {
         // ProRes is a QuickTime codec: MOV family only.
         &[
             (4, "QuickTime (.mov)"),
@@ -55,7 +62,16 @@ pub(crate) fn container_choices(file_type: u32) -> &'static [(i32, &'static str)
 /// silently replace the user's choice with Opus (Issue #4). GIF/WebP
 /// muxers carry no audio in this pipeline.
 pub(crate) fn audio_codec_choices(file_type: u32, container: i32) -> &'static [(i32, &'static str)] {
-    if file_type == u32::from_be_bytes(*b"NukG") || file_type == u32::from_be_bytes(*b"NukW") {
+    if file_type == u32::from_be_bytes(*b"NukS") {
+        match container {
+            10 => &[(3, "Free Lossless Audio (FLAC)")],
+            11 | 12 => &[(1, "Opus")],
+            _ => &[
+                (3, "Free Lossless Audio (FLAC)"),
+                (1, "Opus"),
+            ],
+        }
+    } else if file_type == u32::from_be_bytes(*b"NukG") || file_type == u32::from_be_bytes(*b"NukW") {
         &[]
     } else if container == 7 {
         &[(1, "Opus")]
@@ -80,7 +96,9 @@ pub(crate) fn audio_codec_choices(file_type: u32, container: i32) -> &'static [(
 /// (faststart) is the AV1 default because post-export XMP injection by
 /// Premiere corrupts purely fragmented MP4 sample offsets.
 pub(crate) fn default_container(file_type: u32) -> i32 {
-    if file_type == u32::from_be_bytes(*b"NukP") {
+    if file_type == u32::from_be_bytes(*b"NukS") {
+        10 // FLAC .flac
+    } else if file_type == u32::from_be_bytes(*b"NukP") {
         4 // QuickTime .mov
     } else if file_type == u32::from_be_bytes(*b"Nuk8") || file_type == u32::from_be_bytes(*b"Nuk9") {
         7
@@ -213,6 +231,13 @@ pub unsafe fn handle_generate_default_params(std_parms: *mut exportStdParms, par
                             // Alpha channel (VP9/VP8 WebM only; visibility
                             // toggled in update_param_visibility)
                             builder.add_bool_param(ADBEBasicVideoGroup, b"NukeIncludeAlpha\0", "Include Alpha Channel", false);
+
+                            // Chroma Subsampling (H.264/HEVC/AV1; visibility
+                            // toggled in update_param_visibility)
+                            let chroma_id = b"NukeChromaSubsampling\0";
+                            builder.add_dropdown(ADBEBasicVideoGroup, chroma_id, "Chroma Subsampling", 0);
+                            builder.add_dropdown_item(chroma_id, 0, "4:2:0 (Standard)");
+                            builder.add_dropdown_item(chroma_id, 1, "4:4:4 (Full Chroma)");
 
                             // Custom FFmpeg flags (hidden)
                             builder.add_string_param(ADBEBasicVideoGroup, b"NukeCustomFFmpegFlags\0", "Custom FFmpeg Flags", "");
@@ -482,6 +507,7 @@ pub unsafe fn handle_post_process_params(std_parms: *mut exportStdParms, param1:
                         set_name(b"ADBEVideoContainer\0", "File Extension");
                         set_name(b"NukeVideoColorSpace\0", "Color Space & Bit Depth");
                         set_name(b"NukeIncludeAlpha\0", "Include Alpha Channel");
+                        set_name(b"NukeChromaSubsampling\0", "Chroma Subsampling");
                         set_name(b"NukeCustomFFmpegFlags\0", "Custom FFmpeg Flags");
                         
                         set_name(ADBEAudioTabGroup, "Audio");
@@ -608,6 +634,40 @@ unsafe fn update_param_visibility(ex_id: csSDK_uint32, file_type: csSDK_uint32, 
     // ProRes is intra-only constant quality: no 2-pass statistics.
     let is_prores = file_type == u32::from_be_bytes(*b"NukP");
     set_hidden(b"NukeMultipass\0", is_prores);
+
+    // Chroma subsampling (4:2:0 / 4:4:4): H.264, HEVC, and AV1 only.
+    let supports_chroma = file_type == u32::from_be_bytes(*b"NukH")
+        || file_type == u32::from_be_bytes(*b"NukV")
+        || file_type == u32::from_be_bytes(*b"NukA");
+    let is_audio_only = file_type == u32::from_be_bytes(*b"NukS");
+    set_hidden(b"NukeChromaSubsampling\0", !supports_chroma || is_audio_only);
+
+    // Dedicated audio-only exporter: hide video/encoder/muxer controls while
+    // keeping File Extension (ADBEVideoContainer) and Audio Codec visible.
+    if is_audio_only {
+        set_hidden(ADBEVideoWidth, true);
+        set_hidden(ADBEVideoHeight, true);
+        set_hidden(ADBEVideoFPS, true);
+        set_hidden(ADBEVideoAspect, true);
+        set_hidden(ADBEVideoFieldType, true);
+        set_hidden(b"NukeVideoColorSpace\0", true);
+        set_hidden(b"NukeIncludeAlpha\0", true);
+        set_hidden(ADBEVideoBitrateEncoding, true);
+        set_hidden(ADBEVideoTargetBitrate, true);
+        set_hidden(ADBEVideoMaxBitrate, true);
+        set_hidden(b"NukeVideoConstantQP\0", true);
+        set_hidden(b"NukeVideoTargetQuality\0", true);
+        set_hidden(b"NukeTargetFileSizeMB\0", true);
+        set_hidden(b"NukePreset\0", true);
+        set_hidden(b"NukeTuning\0", true);
+        set_hidden(b"NukeMultipass\0", true);
+        set_hidden(b"NukeLookAhead\0", true);
+        set_hidden(b"NukeAdaptiveQuant\0", true);
+        set_hidden(b"NukeBFrames\0", true);
+        set_hidden(b"NukeBFrameRef\0", true);
+        set_hidden(b"ADBEExporterMultiplexerDropdown\0", true);
+        set_hidden(b"NukeAudioCodec\0", false);
+    }
 }
 
 /// Keep the stored audio codec when the container can carry it, otherwise
@@ -942,6 +1002,12 @@ unsafe fn rebuild_dropdowns(ex_id: csSDK_uint32, file_type: csSDK_uint32, param_
         (3, "RGBA (8-bit with Alpha)"),
     ]);
 
+    // Chroma Subsampling
+    rebuild_int_dropdown(b"NukeChromaSubsampling\0", &[
+        (0, "4:2:0 (Standard)"),
+        (1, "4:4:4 (Full Chroma)"),
+    ]);
+
     // Audio Rate Per Second
     rebuild_float_dropdown(ADBEAudioRatePerSecond, &[
         (32000.0, "32000 Hz"),
@@ -1204,6 +1270,26 @@ mod tests {
         let mp4 = audio_codec_choices(ft(b"NukA"), 1);
         assert_eq!(coerce_audio_codec(mp4, 3), mp4[0].0, "FLAC is not valid in MP4");
         assert_eq!(coerce_audio_codec(mp4, 1), 1, "Opus is valid in MP4");
+    }
+
+    #[test]
+    fn audio_only_container_and_codec_choices() {
+        let nuk_s = ft(b"NukS");
+        assert_eq!(default_container(nuk_s), 10);
+        let containers: Vec<i32> = container_choices(nuk_s).iter().map(|(v, _)| *v).collect();
+        assert_eq!(containers, vec![10, 11, 12]);
+        assert_eq!(
+            audio_codec_choices(nuk_s, 10).iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            vec![3]
+        );
+        assert_eq!(
+            audio_codec_choices(nuk_s, 11).iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            vec![1]
+        );
+        assert_eq!(
+            audio_codec_choices(nuk_s, 12).iter().map(|(v, _)| *v).collect::<Vec<_>>(),
+            vec![1]
+        );
     }
 }
 

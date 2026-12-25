@@ -1,0 +1,20 @@
+name: Feature request
+description: Suggest a new codec, container, exporter option, or workflow improvement
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature description
+      description: What would you like NukeAV to support or improve?
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use case
+      description: How does this help your workflow in Premiere Pro, After Effects, Media Encoder, or Audition?
+    validations:
+      required: true

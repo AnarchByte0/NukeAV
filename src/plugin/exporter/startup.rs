@@ -57,23 +57,30 @@ pub unsafe fn handle_startup(param1: *mut c_void) -> prMALError {
             crate::str_to_utf16("ProRes (Nuke)", core::ptr::addr_of_mut!(info.fileTypeName) as *mut prUTF16Char, 256);
             crate::str_to_utf16("mov", core::ptr::addr_of_mut!(info.fileTypeDefaultExtension) as *mut prUTF16Char, 256);
 
+        } else if info.exportReqIndex == 8 {
+            info.fileType = u32::from_be_bytes(*b"NukS");
+            info.classID = class_id;
+            crate::str_to_utf16("Audio Only (Nuke)", core::ptr::addr_of_mut!(info.fileTypeName) as *mut prUTF16Char, 256);
+            crate::str_to_utf16("flac", core::ptr::addr_of_mut!(info.fileTypeDefaultExtension) as *mut prUTF16Char, 256);
+
         } else {
             return crate::PrExportReturnValue_exportReturn_IterateExporterDone as prMALError;
         }
 
+        let is_audio_only = info.exportReqIndex == 8;
         info.wantsNoProgressBar = 0;
         info.hideInUI = 0;
-        // Video renderer/stream are mandatory in handle_export; tell the
-        // host not to offer audio-only exports with this exporter.
-        info.doesNotSupportAudioOnly = 1;
-        info.canExportVideo = 1;
+        // Video exporters require a video renderer in handle_export; the
+        // dedicated Audio Only exporter (NukS) skips video completely.
+        info.doesNotSupportAudioOnly = if is_audio_only { 0 } else { 1 };
+        info.canExportVideo = if is_audio_only { 0 } else { 1 };
         info.canExportAudio = 1;
         info.singleFrameOnly = 0;
         info.interfaceVersion = EXPORTMOD_VERSION as i32;
         info.isCacheable = 1;
         info.canConformToMatchParams = 1;
         
-        if info.exportReqIndex < 7 {
+        if info.exportReqIndex < 8 {
             return crate::PrExportReturnValue_exportReturn_IterateExporter as prMALError;
         } else {
             return malNoError as prMALError;
