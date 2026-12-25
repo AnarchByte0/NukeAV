@@ -3024,7 +3024,11 @@ mod tests {
 
     #[test]
     fn stem_path_and_track_splitting() {
-        assert_eq!(stem_track_path("out/video.mp4", 1), "out/video_track1.flac");
+        let expected_nested = std::path::Path::new("out")
+            .join("video_track1.flac")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(stem_track_path("out/video.mp4", 1), expected_nested);
         assert_eq!(stem_track_path("clip.mov", 2), "clip_track2.flac");
         let ch4 = vec![vec![0.1f32; 4], vec![0.2; 4], vec![0.3; 4], vec![0.4; 4]];
         let stems4 = split_audio_into_stem_tracks(&ch4);
