@@ -1,4 +1,5 @@
 /target
+/target-msvc
 /output
 *.log
 .idea/
