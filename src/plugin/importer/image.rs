@@ -95,6 +95,7 @@ pub fn worker_thread_loop(
     rx: std::sync::mpsc::Receiver<WorkerCommand>,
 ) {
     let mut last_decoded_frame = -999999;
+    let mut last_pixel_format = None;
     // Kept across commands: at EOF a later request may decode nothing, and
     // must still be clamped to the last frame seen earlier.
     let mut last_frame_number = i32::MIN;
@@ -161,6 +162,9 @@ pub fn worker_thread_loop(
                         avg_frame_rate = (*stream).r_frame_rate;
                     }
                     let start_time = (*stream).start_time;
+                    let demuxer = (*ffmpeg.format_ctx).iformat;
+                    let is_ts = !demuxer.is_null() && !(*demuxer).name.is_null()
+                        && std::ffi::CStr::from_ptr((*demuxer).name).to_bytes().starts_with(b"mpegts");
 
                     let fps = if avg_frame_rate.num > 0 && avg_frame_rate.den > 0 {
                         avg_frame_rate.num as f64 / avg_frame_rate.den as f64
@@ -184,12 +188,16 @@ pub fn worker_thread_loop(
                         // Decode from the preceding keyframe: seeking with
                         // AVSEEK_FLAG_ANY can land on a non-keyframe and
                         // produce corrupt frames with missing references.
-                        let seek_res = av_seek_frame(
-                            ffmpeg.format_ctx,
-                            video_stream_idx,
-                            target_pts,
-                            AVSEEK_FLAG_BACKWARD as i32,
-                        );
+                        // MPEG-TS timestamp seeking is not necessarily keyframe
+                        // seeking. Preroll to recover HEVC reference pictures.
+                        let preroll = (5.0 * time_base.den as f64 / time_base.num.max(1) as f64) as i64;
+                        let origin = if start_time == AV_NOPTS_VALUE { 0 } else { start_time };
+                        let seek_pts = if is_ts { target_pts.saturating_sub(preroll) } else { target_pts };
+                        let seek_res = if is_ts && seek_pts <= origin {
+                            av_seek_frame(ffmpeg.format_ctx, -1, 0, AVSEEK_FLAG_BYTE as i32)
+                        } else {
+                            av_seek_frame(ffmpeg.format_ctx, video_stream_idx, seek_pts, AVSEEK_FLAG_BACKWARD as i32)
+                        };
                         if seek_res < 0 {
                             crate::log_debug!("worker: seek to frame {} failed: {}", requested_frame, seek_res);
                             // Do NOT break the worker loop: clear the pending
@@ -206,6 +214,8 @@ pub fn worker_thread_loop(
                             continue;
                         }
                         avcodec_flush_buffers(ffmpeg.codec_ctx);
+                        last_frame_number = i32::MIN;
+                        av_frame_free(&mut last_frame_clone);
                     }
 
                     let mut decode_attempts = 0;
@@ -218,6 +228,16 @@ pub fn worker_thread_loop(
                         if receive_res == 0 {
                             let fmt = (*ffmpeg.frame).format;
                             let is_hw = is_hw_frame_format(fmt);
+                            if last_pixel_format != Some(fmt) {
+                                let backend = match fmt {
+                                    AV_PIX_FMT_CUDA => "CUDA/NVDEC",
+                                    AV_PIX_FMT_D3D11 | AV_PIX_FMT_D3D11VA_VLD => "D3D11VA",
+                                    _ if is_hw => "other hardware",
+                                    _ => "software",
+                                };
+                                crate::log_debug!("Decoded frame backend: {} (format {})", backend, fmt);
+                                last_pixel_format = Some(fmt);
+                            }
 
                             // Read the timestamp BEFORE any GPU->CPU transfer so
                             // intermediate GOP frames can be skipped on the GPU
@@ -365,20 +385,25 @@ pub fn worker_thread_loop(
                                     break;
                                 }
                                 av_frame_free(&mut prev_frame_clone);
-                                if overshoot_seeks >= 1 {
+                                if overshoot_seeks >= 3 {
                                     break;
                                 }
                                 overshoot_seeks += 1;
                                 last_decoded_frame = requested_frame;
-                                if av_seek_frame(
-                                    ffmpeg.format_ctx,
-                                    video_stream_idx,
-                                    target_pts,
-                                    AVSEEK_FLAG_BACKWARD as i32,
-                                ) < 0 {
+                                let origin = if start_time == AV_NOPTS_VALUE { 0 } else { start_time };
+                                let preroll = (5.0 * (1 << overshoot_seeks) as f64 * time_base.den as f64 / time_base.num.max(1) as f64) as i64;
+                                let seek_pts = if is_ts { target_pts.saturating_sub(preroll) } else { target_pts };
+                                let result = if is_ts && (seek_pts <= origin || overshoot_seeks == 3) {
+                                    av_seek_frame(ffmpeg.format_ctx, -1, 0, AVSEEK_FLAG_BYTE as i32)
+                                } else {
+                                    av_seek_frame(ffmpeg.format_ctx, video_stream_idx, seek_pts, AVSEEK_FLAG_BACKWARD as i32)
+                                };
+                                if result < 0 {
                                     break;
                                 }
                                 avcodec_flush_buffers(ffmpeg.codec_ctx);
+                                last_frame_number = i32::MIN;
+                                av_frame_free(&mut last_frame_clone);
                                 flushed = false;
                                 continue;
                             }

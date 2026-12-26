@@ -2,6 +2,9 @@
 
 # NukeAV
 
+Experimental fork branch: Windows CUDA selection and MPEG-TS seeking fixes.
+See [patch notes, build instructions, and test limitations](CUDA-TS-FIX.md).
+
 ### **N**ative **U**niversal **K**ernel **E**ngine for **A**udio & **V**ideo
 
 **Free, open-source FFmpeg 9.1 importer & exporter plugin for Adobe Premiere Pro, After Effects, Media Encoder, and Audition (2024–2027+), written in Rust.**

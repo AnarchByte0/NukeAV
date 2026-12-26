@@ -239,33 +239,15 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // Try initializing D3D11VA
-            let mut err = av_hwdevice_ctx_create(
-                &mut hw_device_ctx,
-                AV_HWDEVICE_TYPE_D3D11VA,
-                ptr::null(),
-                ptr::null_mut(),
-                0
-            );
-
-            if err == 0 {
-                chosen_hw_name = "D3D11VA";
-            } else {
-                // Try CUDA
-                err = av_hwdevice_ctx_create(
-                    &mut hw_device_ctx,
-                    AV_HWDEVICE_TYPE_CUDA,
-                    ptr::null(),
-                    ptr::null_mut(),
-                    0
-                );
-                if err == 0 {
-                    chosen_hw_name = "CUDA";
-                }
+            // A CUDA device alone does not imply that this decoder includes NVDEC.
+            (hw_device_ctx, chosen_hw_name) = select_decode_device(codec);
+            if chosen_hw_name == "CUDA" {
+                // Reserve surfaces for frames held across seeks by the importer.
+                (*codec_ctx).extra_hw_frames = 8;
             }
         }
     } else {
-        chosen_hw_name = "disabled (disabled via global Adobe GPU preference)";
+        chosen_hw_name = "software (preferences or unsupported profile)";
     }
 
     if !hw_device_ctx.is_null() {
@@ -273,7 +255,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
         (*codec_ctx).get_format = Some(get_format);
     }
 
-    crate::log_debug!("Selected HW Decoder: {}", chosen_hw_name);
+    crate::log_debug!("Requested decoder device: {}", chosen_hw_name);
 
     if avcodec_open2(codec_ctx, codec, ptr::null_mut()) < 0 {
         // `(*codec_ctx).hw_device_ctx` holds its own ref-counted copy from
@@ -527,6 +509,29 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     *file_ref_ptr = handle;
 
     malNoError as prMALError
+}
+
+#[cfg(not(target_os = "macos"))]
+unsafe fn select_decode_device(codec: *const AVCodec) -> (*mut AVBufferRef, &'static str) {
+    for (kind, name) in [(AV_HWDEVICE_TYPE_CUDA, "CUDA"), (AV_HWDEVICE_TYPE_D3D11VA, "D3D11VA")] {
+        let supported = (0..).map_while(|index| unsafe {
+            avcodec_get_hw_config(codec, index).as_ref()
+        }).any(|cfg| cfg.device_type == kind
+            && (cfg.methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0);
+        if !supported {
+            crate::log_debug!("Decoder has no {} hardware support", name);
+            continue;
+        }
+        let mut device = ptr::null_mut();
+        let result = unsafe {
+            av_hwdevice_ctx_create(&mut device, kind, ptr::null(), ptr::null_mut(), 0)
+        };
+        if result == 0 && !device.is_null() {
+            return (device, name);
+        }
+        crate::log_debug!("{} device creation failed: {}", name, result);
+    }
+    (ptr::null_mut(), "software")
 }
 
 pub unsafe fn handle_quiet_file(_param1: *mut c_void) -> prMALError {
