@@ -316,17 +316,20 @@ pub fn worker_thread_loop(
                             // instead of failing forever. Keep the previous
                             // frame clone separately for the VFR-gap case.
                             let prev_frame_number = last_frame_number;
-                            let mut prev_frame_clone = if last_frame_clone.is_null() {
-                                ptr::null_mut()
-                            } else {
-                                av_frame_clone(last_frame_clone)
-                            };
+                            let mut prev_frame_clone = last_frame_clone;
                             last_frame_number = decoded_frame;
-                            av_frame_free(&mut last_frame_clone);
                             last_frame_clone = av_frame_clone(target_frame);
 
                             if decoded_frame == requested_frame {
-                                let cloned = av_frame_clone(target_frame);
+                                let cloned = if !sw_frame.is_null() {
+                                    // Transfer ownership of the fresh CPU frame directly
+                                    // into the cache instead of cloning and freeing it.
+                                    let frame = sw_frame;
+                                    sw_frame = ptr::null_mut();
+                                    frame
+                                } else {
+                                    av_frame_clone(target_frame)
+                                };
                                 if cloned.is_null() {
                                     crate::log_debug!("handle_import_image: av_frame_clone failed for frame={}", requested_frame);
                                     if !sw_frame.is_null() {
@@ -698,16 +701,15 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             colorspace: (*target_frame).colorspace as i32,
             color_range: (*target_frame).color_range as i32,
         };
+        const MAX_SWS_CACHE: usize = 4;
         let mut sws_guard = shared.sws_cache.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_recreate = match sws_guard.as_ref() {
-            Some(cached) => cached.params != params || cached.ctx.is_null(),
-            None => true,
-        };
-        if needs_recreate {
-            if let Some(old) = sws_guard.take()
-                && !old.ctx.is_null() {
-                    sws_freeContext(old.ctx);
-                }
+        let ctx = if let Some(hit_idx) = sws_guard.iter().position(|c| c.params == params && !c.ctx.is_null()) {
+            if hit_idx != 0 {
+                let entry = sws_guard.remove(hit_idx);
+                sws_guard.insert(0, entry);
+            }
+            sws_guard[0].ctx
+        } else {
             let ctx = sws_getContext(
                 params.src_w,
                 params.src_h,
@@ -736,9 +738,16 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
                 };
                 sws_setColorspaceDetails(ctx, coeffs, src_range, coeffs, 1, 0, 1 << 16, 1 << 16);
             }
-            *sws_guard = Some(CachedSws { ctx, params });
-        }
-        let ctx = sws_guard.as_ref().unwrap().ctx;
+            sws_guard.insert(0, CachedSws { ctx, params });
+            if sws_guard.len() > MAX_SWS_CACHE
+                && let Some(mut evicted) = sws_guard.pop()
+                && !evicted.ctx.is_null()
+            {
+                sws_freeContext(evicted.ctx);
+                evicted.ctx = ptr::null_mut();
+            }
+            ctx
+        };
         let scale_res = sws_scale(
             ctx,
             (*target_frame).data.as_ptr() as *const *const u8,

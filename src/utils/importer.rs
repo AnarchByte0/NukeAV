@@ -1,5 +1,162 @@
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
+use std::time::SystemTime;
+
+type FileStamp = (Option<SystemTime>, u64);
+
+fn file_stamp(path: &std::path::Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    Some((meta.modified().ok(), meta.len()))
+}
+
+struct CachedAdobePrefs {
+    path: PathBuf,
+    stamp: FileStamp,
+    content: String,
+}
+
+static ADOBE_PREFS_CACHE: OnceLock<Mutex<Option<CachedAdobePrefs>>> = OnceLock::new();
+
+fn find_adobe_prefs_file() -> Option<PathBuf> {
+    let base_dir = if cfg!(target_os = "windows") {
+        std::env::var("USERPROFILE").ok()
+    } else {
+        std::env::var("HOME").ok()
+    }?;
+
+    let path = PathBuf::from(base_dir)
+        .join("Documents")
+        .join("Adobe")
+        .join("Premiere Pro");
+
+    if !path.exists() {
+        return None;
+    }
+
+    let mut versions = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&path) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            let name_str = file_name.to_string_lossy();
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
+                && name_str.chars().all(|c| c.is_ascii_digit() || c == '.')
+            {
+                versions.push(name_str.into_owned());
+            }
+        }
+    }
+
+    // Sort versions to get the highest (latest version of Premiere Pro)
+    versions.sort_by(|a, b| {
+        let parse = |s: &str| -> Vec<u32> {
+            s.split('.').filter_map(|x| x.parse::<u32>().ok()).collect()
+        };
+        parse(b).cmp(&parse(a))
+    });
+
+    for version in versions {
+        let version_path = path.join(version);
+        if let Ok(entries) = std::fs::read_dir(&version_path) {
+            for entry in entries.flatten() {
+                let file_name = entry.file_name();
+                let name_str = file_name.to_string_lossy();
+                if name_str.starts_with("Profile-") {
+                    let prefs_file = version_path
+                        .join(name_str.as_ref())
+                        .join("Adobe Premiere Pro Prefs");
+                    if prefs_file.exists() {
+                        return Some(prefs_file);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_adobe_prefs_content() -> Option<String> {
+    let cache = ADOBE_PREFS_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref cached) = *guard
+        && let Some(stamp) = file_stamp(&cached.path)
+        && stamp == cached.stamp
+    {
+        return Some(cached.content.clone());
+    }
+    let path = find_adobe_prefs_file()?;
+    let stamp = file_stamp(&path)?;
+    let content = std::fs::read_to_string(&path).ok()?;
+    *guard = Some(CachedAdobePrefs {
+        path,
+        stamp,
+        content: content.clone(),
+    });
+    Some(content)
+}
+
+#[derive(Clone)]
+struct CachedConfigFile {
+    path: PathBuf,
+    stamp: FileStamp,
+    enable_audio_cache: Option<bool>,
+    prefs: crate::importer::types::ImporterPrefs,
+    routing: ImportRoutingConfig,
+}
+
+static CONFIG_FILE_CACHE: OnceLock<Mutex<Option<CachedConfigFile>>> = OnceLock::new();
+
+fn config_file_path() -> Option<PathBuf> {
+    let appdata = if cfg!(target_os = "windows") {
+        std::env::var("APPDATA").ok()
+    } else {
+        std::env::var("HOME")
+            .ok()
+            .map(|h| format!("{h}/Library/Application Support"))
+    }?;
+    Some(PathBuf::from(appdata).join("NukeAV").join("config.txt"))
+}
+
+fn parse_enable_audio_cache(content: &str) -> Option<bool> {
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, value)) = line.split_once('=')
+            && key.trim() == "enable_audio_cache"
+        {
+            return match value.trim() {
+                "true" => Some(true),
+                "false" => Some(false),
+                _ => None,
+            };
+        }
+    }
+    None
+}
+
+fn load_cached_config() -> Option<CachedConfigFile> {
+    let path = config_file_path()?;
+    let stamp = file_stamp(&path)?;
+    let cache = CONFIG_FILE_CACHE.get_or_init(|| Mutex::new(None));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref cached) = *guard
+        && cached.path == path
+        && cached.stamp == stamp
+    {
+        return Some(cached.clone());
+    }
+    let content = std::fs::read_to_string(&path).ok()?;
+    let parsed = CachedConfigFile {
+        path,
+        stamp,
+        enable_audio_cache: parse_enable_audio_cache(&content),
+        prefs: prefs_from_config_text(&content),
+        routing: routing_from_config_text(&content),
+    };
+    *guard = Some(parsed.clone());
+    Some(parsed)
+}
 
 #[cfg(target_os = "windows")]
 #[repr(C)]
@@ -23,76 +180,21 @@ unsafe extern "system" {
 }
 
 pub fn get_adobe_pref_str(key: &str) -> Option<String> {
-    let base_dir = if cfg!(target_os = "windows") {
-        std::env::var("USERPROFILE").ok()
-    } else {
-        std::env::var("HOME").ok()
-    }?;
-    
-    let path = PathBuf::from(base_dir)
-        .join("Documents")
-        .join("Adobe")
-        .join("Premiere Pro");
-    
-    if !path.exists() {
-        return None;
+    let content = load_adobe_prefs_content()?;
+    let start_tag = format!("<{}>", key);
+    let end_tag = format!("</{}>", key);
+    // Prefs files can contain the same key more than once; the last
+    // complete pair is the active one.
+    let mut result = None;
+    let mut search_from = 0;
+    while let Some(rel_start) = content[search_from..].find(&start_tag) {
+        let val_start = search_from + rel_start + start_tag.len();
+        let Some(rel_end) = content[val_start..].find(&end_tag) else { break };
+        let val_end = val_start + rel_end;
+        result = Some(content[val_start..val_end].to_string());
+        search_from = val_end + end_tag.len();
     }
-    
-    // Find all version subdirectories
-    let mut versions = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&path) {
-        for entry in entries.flatten() {
-            let file_name = entry.file_name();
-            let name_str = file_name.to_string_lossy();
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false)
-                && name_str.chars().all(|c| c.is_ascii_digit() || c == '.')
-            {
-                versions.push(name_str.into_owned());
-            }
-        }
-    }
-    
-    // Sort versions to get the highest (latest version of Premiere Pro)
-    versions.sort_by(|a, b| {
-        let parse = |s: &str| -> Vec<u32> {
-            s.split('.').filter_map(|x| x.parse::<u32>().ok()).collect()
-        };
-        parse(b).cmp(&parse(a))
-    });
-    
-    for version in versions {
-        let version_path = path.join(version);
-        // Find Profile directory (e.g. Profile-username)
-        if let Ok(entries) = std::fs::read_dir(&version_path) {
-            for entry in entries.flatten() {
-                let file_name = entry.file_name();
-                let name_str = file_name.to_string_lossy();
-                if name_str.starts_with("Profile-") {
-                    let prefs_file = version_path.join(name_str.as_ref()).join("Adobe Premiere Pro Prefs");
-                    if prefs_file.exists()
-                        && let Ok(content) = std::fs::read_to_string(&prefs_file) {
-                            let start_tag = format!("<{}>", key);
-                            let end_tag = format!("</{}>", key);
-                            // Prefs files can contain the same key more than
-                            // once; the last complete pair is the active one.
-                            let mut result = None;
-                            let mut search_from = 0;
-                            while let Some(rel_start) = content[search_from..].find(&start_tag) {
-                                let val_start = search_from + rel_start + start_tag.len();
-                                let Some(rel_end) = content[val_start..].find(&end_tag) else { break };
-                                let val_end = val_start + rel_end;
-                                result = Some(content[val_start..val_end].to_string());
-                                search_from = val_end + end_tag.len();
-                            }
-                            if result.is_some() {
-                                return result;
-                            }
-                        }
-                }
-            }
-        }
-    }
-    None
+    result
 }
 
 pub fn get_adobe_pref_bool(key: &str) -> Option<bool> {
@@ -152,23 +254,17 @@ pub fn get_dynamic_cache_size() -> usize {
 }
 
 pub fn should_avoid_audio_conform() -> bool {
-    let appdata = if cfg!(target_os = "windows") {
-        std::env::var("APPDATA").ok()
-    } else {
-        std::env::var("HOME").ok().map(|h| format!("{}/Library/Application Support", h))
-    };
-    
-    let appdata_val = match appdata {
-        Some(val) => val,
+    let path = match config_file_path() {
+        Some(p) => p,
         None => return false,
     };
-    
-    let dir = PathBuf::from(appdata_val).join("NukeAV");
-    if !dir.exists() {
-        let _ = std::fs::create_dir_all(&dir);
-    }
-    let path = dir.join("config.txt");
+
     if !path.exists() {
+        if let Some(dir) = path.parent()
+            && !dir.exists()
+        {
+            let _ = std::fs::create_dir_all(dir);
+        }
         let _ = std::fs::write(
             &path,
             "# NukeAV Importer Configuration\n\
@@ -185,31 +281,18 @@ pub fn should_avoid_audio_conform() -> bool {
              # color_range=auto\n"
         );
     }
-    
-    if let Ok(content) = std::fs::read_to_string(&path) {
-        for line in content.lines() {
-            let line = line.trim();
-            // Ignore comments: a commented-out setting must not take effect.
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if let Some((key, value)) = line.split_once('=')
-                && key.trim() == "enable_audio_cache"
-            {
-                match value.trim() {
-                    "true" => return false,  // Force enable audio cache (do NOT avoid conforming)
-                    "false" => return true,  // Force disable audio cache (avoid conforming)
-                    _ => {}
-                }
-            }
-        }
+
+    if let Some(cfg) = load_cached_config()
+        && let Some(enabled) = cfg.enable_audio_cache
+    {
+        return !enabled;
     }
-    
+
     // In "auto" mode:
     if let Some(side_by_side) = get_adobe_pref_bool("BE.Prefs.MediaCache.FilesSideBySide") {
         return side_by_side; // if side-by-side (next to originals) is true, we avoid conforming.
     }
-    
+
     true // default fallback
 }
 
@@ -241,19 +324,9 @@ pub fn prefs_from_config_text(content: &str) -> crate::importer::types::Importer
 
 /// Default per-clip importer prefs from NukeAV/config.txt (if present).
 pub fn default_importer_prefs() -> crate::importer::types::ImporterPrefs {
-    let appdata = if cfg!(target_os = "windows") {
-        std::env::var("APPDATA").ok()
-    } else {
-        std::env::var("HOME").ok().map(|h| format!("{h}/Library/Application Support"))
-    };
-    let Some(dir) = appdata else {
-        return crate::importer::types::ImporterPrefs::default();
-    };
-    let path = PathBuf::from(dir).join("NukeAV").join("config.txt");
-    match std::fs::read_to_string(path) {
-        Ok(content) => prefs_from_config_text(&content),
-        Err(_) => crate::importer::types::ImporterPrefs::default(),
-    }
+    load_cached_config()
+        .map(|c| c.prefs)
+        .unwrap_or_default()
 }
 
 /// Number of audio channels handed to the host. Multichannel (5.1/7.1) sources
@@ -315,19 +388,9 @@ pub fn routing_from_config_text(content: &str) -> ImportRoutingConfig {
 
 /// Load container-routing overrides from NukeAV/config.txt (if present).
 pub fn import_routing_config() -> ImportRoutingConfig {
-    let appdata = if cfg!(target_os = "windows") {
-        std::env::var("APPDATA").ok()
-    } else {
-        std::env::var("HOME").ok().map(|h| format!("{h}/Library/Application Support"))
-    };
-    let Some(dir) = appdata else {
-        return ImportRoutingConfig::default();
-    };
-    let path = PathBuf::from(dir).join("NukeAV").join("config.txt");
-    match std::fs::read_to_string(path) {
-        Ok(content) => routing_from_config_text(&content),
-        Err(_) => ImportRoutingConfig::default(),
-    }
+    load_cached_config()
+        .map(|c| c.routing)
+        .unwrap_or_default()
 }
 
 /// Video codecs accepted in containers Adobe does not natively import

@@ -4,6 +4,30 @@
 //! RGBA frames (<=256 unique colors) losslessly, preserving alpha=0 as the
 //! transparent index.
 
+struct ColorBox {
+    pixels: Vec<[u8; 3]>,
+    min: [u8; 3],
+    max: [u8; 3],
+}
+
+impl ColorBox {
+    fn from_pixels(pixels: Vec<[u8; 3]>) -> Self {
+        let mut min = [255u8; 3];
+        let mut max = [0u8; 3];
+        for p in &pixels {
+            for c in 0..3 {
+                if p[c] < min[c] {
+                    min[c] = p[c];
+                }
+                if p[c] > max[c] {
+                    max[c] = p[c];
+                }
+            }
+        }
+        Self { pixels, min, max }
+    }
+}
+
 /// Build a palette of at most `max_colors` RGB entries via median cut over
 /// the given RGB samples. Deterministic for a given input order.
 pub fn median_cut_palette(samples: &[[u8; 3]], max_colors: usize) -> Vec<[u8; 3]> {
@@ -11,18 +35,16 @@ pub fn median_cut_palette(samples: &[[u8; 3]], max_colors: usize) -> Vec<[u8; 3]
     if samples.is_empty() {
         return vec![[0, 0, 0]];
     }
-    let mut boxes: Vec<Vec<[u8; 3]>> = vec![samples.to_vec()];
+    let mut boxes: Vec<ColorBox> = vec![ColorBox::from_pixels(samples.to_vec())];
     while boxes.len() < max_colors {
-        // Pick the box with the largest channel range (ties: larger box).
-        let mut best: Option<(usize, usize, i32)> = None; // (box idx, channel, range)
+        // Pick the box with the largest channel range in O(boxes).
+        let mut best: Option<(usize, usize, u8)> = None; // (box idx, channel, range)
         for (i, b) in boxes.iter().enumerate() {
-            if b.len() < 2 {
+            if b.pixels.len() < 2 {
                 continue;
             }
             for ch in 0..3 {
-                let min = b.iter().map(|p| p[ch]).min().unwrap_or(0);
-                let max = b.iter().map(|p| p[ch]).max().unwrap_or(0);
-                let range = max as i32 - min as i32;
+                let range = b.max[ch].saturating_sub(b.min[ch]);
                 let better = match best {
                     None => true,
                     Some((_, _, best_range)) => range > best_range,
@@ -33,19 +55,19 @@ pub fn median_cut_palette(samples: &[[u8; 3]], max_colors: usize) -> Vec<[u8; 3]
             }
         }
         let Some((idx, ch, _)) = best else { break };
-        let mut b = boxes.remove(idx);
-        b.sort_by_key(|p| p[ch]);
-        let mid = b.len() / 2;
-        let tail = b.split_off(mid);
-        boxes.push(b);
-        boxes.push(tail);
+        let mut b = boxes.swap_remove(idx);
+        let mid = b.pixels.len() / 2;
+        b.pixels.select_nth_unstable_by_key(mid, |p| p[ch]);
+        let tail = b.pixels.split_off(mid);
+        boxes.push(ColorBox::from_pixels(b.pixels));
+        boxes.push(ColorBox::from_pixels(tail));
     }
     boxes
         .iter()
         .map(|b| {
-            let n = b.len().max(1) as u32;
+            let n = b.pixels.len().max(1) as u32;
             let mut avg = [0u32; 3];
-            for p in b.iter() {
+            for p in &b.pixels {
                 for c in 0..3 {
                     avg[c] += p[c] as u32;
                 }
@@ -77,6 +99,8 @@ pub struct PaletteQuantizer {
     /// 5-bit-per-channel bin -> palette index cache (-1 = unknown).
     bin_cache: Vec<i32>,
     dither: i32,
+    err_cur: Vec<f32>,
+    err_next: Vec<f32>,
 }
 
 impl PaletteQuantizer {
@@ -85,6 +109,8 @@ impl PaletteQuantizer {
             palette,
             bin_cache: vec![-1; 32 * 32 * 32],
             dither,
+            err_cur: Vec::new(),
+            err_next: Vec::new(),
         }
     }
 
@@ -97,23 +123,24 @@ impl PaletteQuantizer {
     /// and reset the per-bin nearest-color cache.
     pub fn set_palette(&mut self, palette: Vec<[u8; 3]>) {
         self.palette = palette;
-        self.bin_cache.iter_mut().for_each(|v| *v = -1);
+        self.bin_cache.fill(-1);
     }
 
     fn nearest(&mut self, r: i32, g: i32, b: i32) -> usize {
-        let qr = r.clamp(0, 255) as usize;
-        let qg = g.clamp(0, 255) as usize;
-        let qb = b.clamp(0, 255) as usize;
-        let bin = ((qr >> 3) << 10) | ((qg >> 3) << 5) | (qb >> 3);
+        let qr = r.clamp(0, 255);
+        let qg = g.clamp(0, 255);
+        let qb = b.clamp(0, 255);
+        let bin = (((qr >> 3) << 10) | ((qg >> 3) << 5) | (qb >> 3)) as usize;
         if self.bin_cache[bin] >= 0 {
             return self.bin_cache[bin] as usize;
         }
         let mut best = 0usize;
-        let mut best_dist = i64::MAX;
+        // Max squared RGB distance is 3 * 255^2 = 195_075 (fits comfortably in i32).
+        let mut best_dist = i32::MAX;
         for (i, c) in self.palette.iter().enumerate() {
-            let dr = qr as i64 - c[0] as i64;
-            let dg = qg as i64 - c[1] as i64;
-            let db = qb as i64 - c[2] as i64;
+            let dr = qr - c[0] as i32;
+            let dg = qg - c[1] as i32;
+            let db = qb - c[2] as i32;
             let d = dr * dr + dg * dg + db * db;
             if d < best_dist {
                 best_dist = d;
@@ -264,23 +291,32 @@ impl PaletteQuantizer {
     }
 
     unsafe fn process_diffusion(&mut self, data: *mut u8, width: usize, height: usize, stride: usize) {
-        // (dx, dy, weight) excluding the center; divisor = weight sum.
-        const FLOYD: &[(i32, i32, f32)] = &[(1, 0, 7.0), (-1, 1, 3.0), (0, 1, 5.0), (1, 1, 1.0)];
-        const SIERRA2_4A: &[(i32, i32, f32)] = &[
-            (1, 0, 2.0),
-            (2, 0, 1.0),
-            (-1, 1, 1.0),
-            (0, 1, 2.0),
-            (1, 1, 1.0),
-            (2, 1, 1.0),
+        // (dx, dy, normalized weight) excluding the center; pre-divided so
+        // the inner pixel loop only multiplies.
+        const FLOYD: &[(i32, i32, f32)] = &[
+            (1, 0, 7.0 / 16.0),
+            (-1, 1, 3.0 / 16.0),
+            (0, 1, 5.0 / 16.0),
+            (1, 1, 1.0 / 16.0),
         ];
-        let (kernel, divisor): (&[(i32, i32, f32)], f32) = if self.dither == 0 {
-            (SIERRA2_4A, 8.0)
+        const SIERRA2_4A: &[(i32, i32, f32)] = &[
+            (1, 0, 2.0 / 8.0),
+            (2, 0, 1.0 / 8.0),
+            (-1, 1, 1.0 / 8.0),
+            (0, 1, 2.0 / 8.0),
+            (1, 1, 1.0 / 8.0),
+            (2, 1, 1.0 / 8.0),
+        ];
+        let kernel: &[(i32, i32, f32)] = if self.dither == 0 {
+            SIERRA2_4A
         } else {
-            (FLOYD, 16.0)
+            FLOYD
         };
-        let mut err_cur = vec![0f32; width * 3];
-        let mut err_next = vec![0f32; width * 3];
+        let row_len = width * 3;
+        self.err_cur.resize(row_len, 0.0);
+        self.err_cur.fill(0.0);
+        self.err_next.resize(row_len, 0.0);
+        self.err_next.fill(0.0);
         for y in 0..height {
             for x in 0..width {
                 let px = data.add(y * stride + x * 4);
@@ -292,9 +328,9 @@ impl PaletteQuantizer {
                     continue;
                 }
                 let base = x * 3;
-                let vr = *px.add(2) as f32 + err_cur[base];
-                let vg = *px.add(1) as f32 + err_cur[base + 1];
-                let vb = *px.add(0) as f32 + err_cur[base + 2];
+                let vr = *px.add(2) as f32 + self.err_cur[base];
+                let vg = *px.add(1) as f32 + self.err_cur[base + 1];
+                let vb = *px.add(0) as f32 + self.err_cur[base + 2];
                 let idx = self.nearest(vr.round() as i32, vg.round() as i32, vb.round() as i32);
                 let c = self.palette[idx];
                 let er = vr - c[0] as f32;
@@ -309,15 +345,15 @@ impl PaletteQuantizer {
                     if nx < 0 || nx >= width as i32 {
                         continue;
                     }
-                    let target = if dy == 0 { &mut err_cur } else { &mut err_next };
+                    let target = if dy == 0 { &mut self.err_cur } else { &mut self.err_next };
                     let nb = nx as usize * 3;
-                    target[nb] += er * w / divisor;
-                    target[nb + 1] += eg * w / divisor;
-                    target[nb + 2] += eb * w / divisor;
+                    target[nb] += er * w;
+                    target[nb + 1] += eg * w;
+                    target[nb + 2] += eb * w;
                 }
             }
-            std::mem::swap(&mut err_cur, &mut err_next);
-            err_next.iter_mut().for_each(|v| *v = 0.0);
+            std::mem::swap(&mut self.err_cur, &mut self.err_next);
+            self.err_next.fill(0.0);
         }
     }
 }

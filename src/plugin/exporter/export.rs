@@ -862,6 +862,9 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                 ];
                                                 let pixel_format_count = if wants_hdr { 2 } else { 1 };
                                                 let mut hdr_f32_buffer: Vec<f32> = Vec::new();
+                                                let mut audio_channel_buffers: Vec<Vec<f32>> = Vec::new();
+                                                let mut audio_channel_ptrs: Vec<*mut f32> = Vec::new();
+                                                let mut last_file_bytes: u64 = 0;
                                                 let mut frame_index = 0;
                                                 let mut total_audio_samples_requested = 0;
                                                 let mut export_aborted = false;
@@ -961,7 +964,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 let frame_size = (row_bytes as usize) * (height as usize);
                                                                 let pixel_slice = core::slice::from_raw_parts(pixel_ptr as *const u8, frame_size);
                                                                 
-                                                                let mut audio_samples: Option<Vec<Vec<f32>>> = None;
+                                                                let mut has_audio_chunk = false;
                                                                 frame_index += 1;
  
                                                                 // Only pull audio on the pass that actually muxes it:
@@ -973,18 +976,31 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
  
                                                                     if samples_to_request > 0 {
                                                                         let audio_suite = &*(audio_suite_ptr as *const PrSDKSequenceAudioSuite);
-                                                                        let mut channel_buffers = vec![vec![0.0f32; samples_to_request as usize]; channels as usize];
-                                                                        let mut channel_ptrs: Vec<*mut f32> = channel_buffers.iter_mut().map(|buf| buf.as_mut_ptr()).collect();
+                                                                        let ch_count = channels.max(0) as usize;
+                                                                        let req_len = samples_to_request as usize;
+                                                                        if audio_channel_buffers.len() != ch_count {
+                                                                            audio_channel_buffers.resize_with(ch_count, Vec::new);
+                                                                        }
+                                                                        audio_channel_ptrs.clear();
+                                                                        for buf in audio_channel_buffers.iter_mut() {
+                                                                            buf.resize(req_len, 0.0f32);
+                                                                            audio_channel_ptrs.push(buf.as_mut_ptr());
+                                                                        }
  
                                                                         if let Some(get_audio) = audio_suite.GetAudio {
-                                                                            let err = get_audio(audio_render_id, samples_to_request as csSDK_uint32, channel_ptrs.as_mut_ptr(), 0);
+                                                                            let err = get_audio(audio_render_id, samples_to_request as csSDK_uint32, audio_channel_ptrs.as_mut_ptr(), 0);
                                                                             if err == 0 {
-                                                                                audio_samples = Some(channel_buffers);
+                                                                                has_audio_chunk = true;
                                                                                 total_audio_samples_requested += samples_to_request;
                                                                             }
                                                                         }
                                                                     }
                                                                 }
+                                                                let audio_samples: Option<&[Vec<f32>]> = if has_audio_chunk {
+                                                                    Some(audio_channel_buffers.as_slice())
+                                                                } else {
+                                                                    None
+                                                                };
  
                                                                 // If HDR was requested but the host returned 8-bit
                                                                 // BGRA, expand it to float instead of
@@ -993,14 +1009,15 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                     && actual_format == PrPixelFormat_PrPixelFormat_BGRA_4444_8u
                                                                     && row_bytes as usize >= (width as usize).saturating_mul(4)
                                                                 {
+                                                                    const INV_255: f32 = 1.0 / 255.0;
                                                                     let row_elems = (width as usize).saturating_mul(4);
                                                                     hdr_f32_buffer.resize((height as usize).saturating_mul(row_elems), 0.0);
                                                                     for row in 0..height as usize {
                                                                         let src_start = row * row_bytes as usize;
                                                                         let src = &pixel_slice[src_start..src_start + row_elems];
                                                                         let dst = &mut hdr_f32_buffer[row * row_elems..(row + 1) * row_elems];
-                                                                        for i in 0..row_elems {
-                                                                            dst[i] = src[i] as f32 / 255.0;
+                                                                        for (d, &s) in dst.iter_mut().zip(src) {
+                                                                            *d = s as f32 * INV_255;
                                                                         }
                                                                     }
                                                                     (
@@ -1013,7 +1030,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                 };
                                                                 let frame_slice = core::slice::from_raw_parts(frame_ptr, frame_len);
 
-                                                                if let Some(ref samples) = audio_samples
+                                                                if let Some(samples) = audio_samples
                                                                     && !stem_encoders.is_empty()
                                                                 {
                                                                     let stems = crate::exporter::ffmpeg::split_audio_into_stem_tracks(samples);
@@ -1021,7 +1038,7 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                         let _ = s_enc.encode_frame(None, Some(stem));
                                                                     }
                                                                 }
-                                                                if let Err(e) = encoder.encode_frame(Some((frame_slice, frame_row_bytes)), audio_samples.as_deref()) {
+                                                                if let Err(e) = encoder.encode_frame(Some((frame_slice, frame_row_bytes)), audio_samples) {
                                                                     log_debug(&format!("Error during encode_frame: {}", e));
                                                                     crate::log_debug!("Export error during encode_frame: {}", e);
                                                                     export_error = Some(PrExportReturnValue_exportReturn_ErrVideoEncoder as prMALError);
@@ -1035,8 +1052,12 @@ pub unsafe fn handle_export(std_parms: *mut exportStdParms, param1: *mut c_void)
                                                                         pass_fraction
                                                                     };
                                                                     
-                                                                    // Estimate file size
-                                                                    let current_bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(0);
+                                                                    // Estimate file size (stat at most every 15 frames to avoid
+                                                                    // hammering the filesystem in the render hot loop).
+                                                                    if frame_index == 1 || frame_index % 15 == 0 || frame_index == total_frames {
+                                                                        last_file_bytes = std::fs::metadata(&output_path).map(|m| m.len()).unwrap_or(last_file_bytes);
+                                                                    }
+                                                                    let current_bytes = last_file_bytes;
                                                                     let est_bytes = if frame_index > 0 {
                                                                         (current_bytes as f64 / frame_index as f64) * total_frames as f64
                                                                     } else {

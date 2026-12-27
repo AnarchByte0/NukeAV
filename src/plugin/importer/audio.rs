@@ -2,7 +2,7 @@ use std::ffi::c_void;
 use std::ptr;
 use crate::*;
 use crate::ffmpeg_ffi::*;
-use crate::importer::types::get_instance;
+use crate::importer::types::{AudioBufferState, get_instance};
 
 // AV_NOPTS_VALUE = INT64_MIN (i64::MIN) per FFmpeg definition
 const AV_NOPTS_VALUE: i64 = i64::MIN;
@@ -60,12 +60,8 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     let num_channels = num_channels.min(audio.buffer.len());
 
     // Check if we need to seek (use the shortest channel as the bound so
-    // divergent channel lengths can never cause an out-of-range drain).
-    let min_buffer_len = audio.buffer[..num_channels]
-        .iter()
-        .map(|c| c.len())
-        .min()
-        .unwrap_or(0) as i64;
+    // divergent channel lengths can never cause an out-of-range advance).
+    let min_buffer_len = audio.available_len(num_channels) as i64;
     let in_buffer_range = position >= audio.start_sample
         && position < audio.start_sample.saturating_add(min_buffer_len);
 
@@ -81,7 +77,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
             0
         };
 
-        crate::log_verbose!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, audio.start_sample, audio.buffer[0].len());
+        crate::log_verbose!("[audio] seek: pos={} target_pts={} old_start={} old_len={}", position, target_pts, audio.start_sample, min_buffer_len);
 
         let seek_res = av_seek_frame(
             ffmpeg.audio_format_ctx,
@@ -94,17 +90,13 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         }
         avcodec_flush_buffers(ffmpeg.audio_codec_ctx);
 
-        for ch in 0..num_channels {
-            audio.buffer[ch].clear();
-        }
+        audio.clear_buffers(num_channels);
         audio.start_sample = position;
         audio.needs_first_pts = true;
     } else {
         let discard = (position - audio.start_sample) as usize;
         if discard > 0 {
-            for ch in 0..num_channels {
-                audio.buffer[ch].drain(0..discard);
-            }
+            audio.advance(discard, num_channels);
             audio.start_sample = position;
         }
     }
@@ -117,7 +109,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     // samples: when the first decoded PTS rewinds audio_buffer_start_sample
     // below position (AVSEEK_FLAG_BACKWARD lands early), the buffer needs
     // extra content before anything maps onto the requested range.
-    while audio.start_sample.saturating_add(audio.buffer[0].len() as i64) < position.saturating_add(size as i64) {
+    while audio.start_sample.saturating_add(audio.available_len(num_channels) as i64) < position.saturating_add(size as i64) {
         if av_read_frame(ffmpeg.audio_format_ctx, ffmpeg.audio_packet) < 0 {
             break;
         }
@@ -145,23 +137,12 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
 
                     if audio.start_sample > position {
                         let gap = (audio.start_sample - position) as usize;
-                        for ch in 0..num_channels {
-                            let mut zeros = vec![0.0f32; gap];
-                            zeros.extend(&audio.buffer[ch]);
-                            audio.buffer[ch] = zeros;
-                        }
+                        audio.prepend_zeros(gap, num_channels);
                         audio.start_sample = position;
                         crate::log_verbose!("[audio] gap padded: {} samples", gap);
                     }
 
                     let nb_samples = (*frame).nb_samples;
-                    let out_samples = if !ffmpeg.swr_ctx.is_null() {
-                        swr_get_out_samples(ffmpeg.swr_ctx, nb_samples)
-                    } else {
-                        nb_samples
-                    };
-
-                    let mut resampled_channels = vec![vec![0.0f32; out_samples as usize]; num_channels];
 
                     // Planar source planes: extended_data for >8 channels,
                     // data[ch] fallback only within the 8-entry array.
@@ -176,27 +157,70 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                     };
 
                     if !ffmpeg.swr_ctx.is_null() {
-                        let mut out_ptrs: Vec<*mut u8> = resampled_channels.iter_mut().map(|ch| ch.as_mut_ptr() as *mut u8).collect();
-                        // Input planes come from the source layout (e.g. 6 for 5.1),
-                        // which differs from num_channels when downmixing.
-                        let in_planes = if av_sample_fmt_is_planar((*frame).format) != 0 {
-                            in_channels
-                        } else {
-                            1
-                        };
-                        let mut in_ptrs: Vec<*const u8> = (0..in_planes).map(&frame_plane).collect();
+                        let out_samples = swr_get_out_samples(ffmpeg.swr_ctx, nb_samples);
+                        if out_samples > 0 {
+                            let out_len = out_samples as usize;
+                            let AudioBufferState {
+                                ref mut buffer,
+                                ref mut resample_scratch,
+                                ..
+                            } = *audio;
+                            if resample_scratch.len() < num_channels {
+                                resample_scratch.resize_with(num_channels, Vec::new);
+                            }
+                            for ch_buf in &mut resample_scratch[..num_channels] {
+                                if ch_buf.len() < out_len {
+                                    ch_buf.resize(out_len, 0.0f32);
+                                }
+                            }
 
-                        let converted = swr_convert(
-                            ffmpeg.swr_ctx,
-                            out_ptrs.as_mut_ptr(),
-                            out_samples,
-                            in_ptrs.as_mut_ptr(),
-                            nb_samples,
-                        );
+                            let mut out_ptrs_stack = [ptr::null_mut::<u8>(); 16];
+                            let mut out_ptrs_vec: Vec<*mut u8>;
+                            let out_ptrs: &mut [*mut u8] = if num_channels <= 16 {
+                                for ch in 0..num_channels {
+                                    out_ptrs_stack[ch] = resample_scratch[ch].as_mut_ptr() as *mut u8;
+                                }
+                                &mut out_ptrs_stack[..num_channels]
+                            } else {
+                                out_ptrs_vec = resample_scratch[..num_channels]
+                                    .iter_mut()
+                                    .map(|ch| ch.as_mut_ptr() as *mut u8)
+                                    .collect();
+                                out_ptrs_vec.as_mut_slice()
+                            };
 
-                        if converted > 0 {
-                            for ch in 0..num_channels {
-                                audio.buffer[ch].extend_from_slice(&resampled_channels[ch][..converted as usize]);
+                            // Input planes come from the source layout (e.g. 6 for 5.1),
+                            // which differs from num_channels when downmixing.
+                            let in_planes = if av_sample_fmt_is_planar((*frame).format) != 0 {
+                                in_channels
+                            } else {
+                                1
+                            };
+                            let mut in_ptrs_stack = [ptr::null::<u8>(); 16];
+                            let mut in_ptrs_vec: Vec<*const u8>;
+                            let in_ptrs: &[*const u8] = if in_planes <= 16 {
+                                for ch in 0..in_planes {
+                                    in_ptrs_stack[ch] = frame_plane(ch);
+                                }
+                                &in_ptrs_stack[..in_planes]
+                            } else {
+                                in_ptrs_vec = (0..in_planes).map(&frame_plane).collect();
+                                in_ptrs_vec.as_slice()
+                            };
+
+                            let converted = swr_convert(
+                                ffmpeg.swr_ctx,
+                                out_ptrs.as_mut_ptr(),
+                                out_samples,
+                                in_ptrs.as_ptr(),
+                                nb_samples,
+                            );
+
+                            if converted > 0 {
+                                let n = converted as usize;
+                                for ch in 0..num_channels {
+                                    buffer[ch].extend_from_slice(&resample_scratch[ch][..n]);
+                                }
                             }
                         }
                     } else if (*frame).format == AV_SAMPLE_FMT_FLTP {
@@ -231,35 +255,26 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
         av_packet_unref(ffmpeg.audio_packet);
     }
 
-    // Normalize so buffer[0] maps exactly to `position`: without this drain,
-    // audio content from before `position` would be served at `position`
-    // (audio lagging behind video after every seek).
+    // Normalize so buffer[read_offset] maps exactly to `position`: without
+    // this advance, audio content from before `position` would be served at
+    // `position` (audio lagging behind video after every seek).
     let delta = position - audio.start_sample;
     if delta > 0 {
         let skip = delta as usize;
-        let min_len = audio.buffer[..num_channels]
-            .iter()
-            .map(|c| c.len())
-            .min()
-            .unwrap_or(0);
+        let min_len = audio.available_len(num_channels);
         if skip <= min_len {
-            for ch in 0..num_channels {
-                audio.buffer[ch].drain(0..skip);
-            }
+            audio.advance(skip, num_channels);
             audio.start_sample = position;
             crate::log_verbose!("[audio] realign: drained {} samples", skip);
         } else {
-            crate::log_debug!("[audio] realign skipped: skip={} > buffer len={}", skip, audio.buffer[0].len());
+            crate::log_debug!("[audio] realign skipped: skip={} > buffer len={}", skip, min_len);
         }
     }
 
     // Shortest channel bounds the copy so divergent lengths cannot panic.
-    let min_len = audio.buffer[..num_channels]
-        .iter()
-        .map(|c| c.len())
-        .min()
-        .unwrap_or(0);
+    let min_len = audio.available_len(num_channels);
     let copy_size = std::cmp::min(size as usize, min_len);
+    let read_offset = audio.read_offset;
 
     for ch in 0..host_channels {
         let dest = *buffer.add(ch);
@@ -267,7 +282,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
             continue;
         }
         if copy_size > 0 {
-            let src = &audio.buffer[ch][..copy_size];
+            let src = &audio.buffer[ch][read_offset..read_offset + copy_size];
             ptr::copy_nonoverlapping(src.as_ptr(), dest, copy_size);
         }
 
@@ -279,9 +294,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
     }
 
     if copy_size > 0 {
-        for ch in 0..num_channels {
-            audio.buffer[ch].drain(0..copy_size);
-        }
+        audio.advance(copy_size, num_channels);
     }
     audio.start_sample += copy_size as i64;
     crate::log_verbose!("[audio] served: pos={} size={} copy={} short_fill={}", position, size, copy_size, copy_size < size as usize);

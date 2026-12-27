@@ -168,6 +168,8 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     let has_alpha = crate::importer::info::pix_fmt_has_alpha((*video_codec_par).format)
         || crate::importer::info::alpha_mode_is_one(alpha_mode.as_deref());
 
+    let gpu_enabled = crate::utils::importer::is_gpu_acceleration_enabled();
+
     // With GPU acceleration on Windows, prefer the native AV1 decoder: it
     // honors D3D11VA/CUDA hw_device_ctx, while libdav1d silently ignores
     // it and decodes on CPU. Fall back to the generic decoder if unavailable.
@@ -177,7 +179,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     } else if has_alpha && codec_name == "vp8" {
         let libvpx = avcodec_find_decoder_by_name(c"libvpx".as_ptr());
         if !libvpx.is_null() { libvpx } else { avcodec_find_decoder(codec_id) }
-    } else if codec_name == "av1" && crate::utils::importer::is_gpu_acceleration_enabled() {
+    } else if codec_name == "av1" && gpu_enabled {
         let native = avcodec_find_decoder_by_name(c"av1".as_ptr());
         if !native.is_null() { native } else { avcodec_find_decoder(codec_id) }
     } else {
@@ -229,7 +231,7 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     // Device contexts are created lazily inside the open loop so a
     // successful CUDA open does not create and discard a D3D11VA device.
     let mut candidates: Vec<(Option<AVHWDeviceType>, &'static str)> = Vec::new();
-    if crate::utils::importer::is_gpu_acceleration_enabled() && !prefs.force_software && !has_alpha && !hw_unsupported_profile {
+    if gpu_enabled && !prefs.force_software && !has_alpha && !hw_unsupported_profile {
         #[cfg(target_os = "macos")]
         {
             candidates.push((Some(AV_HWDEVICE_TYPE_VIDEOTOOLBOX), "VideoToolbox"));
@@ -507,13 +509,15 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
             buffer: audio_buffer,
             start_sample: 0,
             needs_first_pts: false,
+            read_offset: 0,
+            resample_scratch: Vec::new(),
         }),
         hw_device_ctx,
         bit_depth,
         prefs,
         last_decoded_frame: Mutex::new(-999999),
         temp_bgra64_buffer: Mutex::new(Vec::new()),
-        sws_cache: Mutex::new(None),
+        sws_cache: Mutex::new(Vec::new()),
     });
 
     let handle = register_instance(shared);

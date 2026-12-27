@@ -268,6 +268,79 @@ pub struct AudioBufferState {
     pub buffer: Vec<Vec<f32>>,
     pub start_sample: i64,
     pub needs_first_pts: bool,
+    /// Cursor into `buffer[ch]` to avoid O(n) `Vec::drain` shifts on every read.
+    pub read_offset: usize,
+    /// Reusable scratch buffers for `swr_convert`.
+    pub resample_scratch: Vec<Vec<f32>>,
+}
+
+impl AudioBufferState {
+    pub fn available_len(&self, num_channels: usize) -> usize {
+        let ch_count = num_channels.min(self.buffer.len());
+        self.buffer[..ch_count]
+            .iter()
+            .map(|c| c.len().saturating_sub(self.read_offset))
+            .min()
+            .unwrap_or(0)
+    }
+
+    pub fn advance(&mut self, count: usize, num_channels: usize) {
+        let ch_count = num_channels.min(self.buffer.len());
+        self.read_offset = self.read_offset.saturating_add(count);
+        let min_rem = self.available_len(ch_count);
+        if min_rem == 0 {
+            for ch in 0..ch_count {
+                self.buffer[ch].clear();
+            }
+            self.read_offset = 0;
+            return;
+        }
+        let max_len = self.buffer[..ch_count]
+            .iter()
+            .map(|c| c.len())
+            .max()
+            .unwrap_or(0);
+        if self.read_offset >= 4096 && self.read_offset.saturating_mul(2) >= max_len {
+            let offset = self.read_offset;
+            for ch in 0..ch_count {
+                let drain_end = offset.min(self.buffer[ch].len());
+                self.buffer[ch].drain(0..drain_end);
+            }
+            self.read_offset = 0;
+        }
+    }
+
+    pub fn clear_buffers(&mut self, num_channels: usize) {
+        let ch_count = num_channels.min(self.buffer.len());
+        for ch in 0..ch_count {
+            self.buffer[ch].clear();
+        }
+        self.read_offset = 0;
+    }
+
+    pub fn prepend_zeros(&mut self, gap: usize, num_channels: usize) {
+        if gap == 0 {
+            return;
+        }
+        let ch_count = num_channels.min(self.buffer.len());
+        if self.read_offset >= gap {
+            let new_offset = self.read_offset - gap;
+            for ch in 0..ch_count {
+                self.buffer[ch][new_offset..self.read_offset].fill(0.0);
+            }
+            self.read_offset = new_offset;
+        } else {
+            let old_offset = self.read_offset;
+            for ch in 0..ch_count {
+                let rem = &self.buffer[ch][old_offset.min(self.buffer[ch].len())..];
+                let mut zeros = Vec::with_capacity(gap + rem.len());
+                zeros.resize(gap, 0.0f32);
+                zeros.extend_from_slice(rem);
+                self.buffer[ch] = zeros;
+            }
+            self.read_offset = 0;
+        }
+    }
 }
 
 /// State shared between the synchronous importer instance and any async
@@ -296,7 +369,7 @@ pub struct ImporterShared {
     pub hw_device_ctx: *mut AVBufferRef,
     pub last_decoded_frame: Mutex<i32>,
     pub temp_bgra64_buffer: Mutex<Vec<u16>>,
-    pub sws_cache: Mutex<Option<CachedSws>>,
+    pub sws_cache: Mutex<Vec<CachedSws>>,
 }
 unsafe impl Send for ImporterShared {}
 unsafe impl Sync for ImporterShared {}
@@ -357,10 +430,11 @@ impl Drop for ImporterShared {
             }
 
             let mut sws_guard = self.sws_cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(cached) = sws_guard.take()
-                && !cached.ctx.is_null() {
+            for cached in sws_guard.drain(..) {
+                if !cached.ctx.is_null() {
                     sws_freeContext(cached.ctx);
                 }
+            }
 
             // Free context struct itself
             let mut ffmpeg = self.ffmpeg.lock().unwrap_or_else(|e| e.into_inner());
@@ -616,5 +690,41 @@ mod tests {
             input.streams = streams.as_mut_ptr();
             assert_eq!(select_streams(&mut input, 0), (0, 1));
         }
+    }
+
+    #[test]
+    fn audio_buffer_state_cursor_and_compaction() {
+        let mut state = AudioBufferState {
+            buffer: vec![vec![1.0, 2.0, 3.0, 4.0], vec![10.0, 20.0, 30.0, 40.0]],
+            start_sample: 0,
+            needs_first_pts: false,
+            read_offset: 0,
+            resample_scratch: Vec::new(),
+        };
+        assert_eq!(state.available_len(2), 4);
+        state.advance(2, 2);
+        assert_eq!(state.read_offset, 2);
+        assert_eq!(state.available_len(2), 2);
+        // In-place prepend reuses space before read_offset without reallocating.
+        state.prepend_zeros(2, 2);
+        assert_eq!(state.read_offset, 0);
+        assert_eq!(state.buffer[0], vec![0.0, 0.0, 3.0, 4.0]);
+        assert_eq!(state.buffer[1], vec![0.0, 0.0, 30.0, 40.0]);
+        // Reallocating prepend when read_offset < gap.
+        state.prepend_zeros(1, 2);
+        assert_eq!(state.read_offset, 0);
+        assert_eq!(state.buffer[0], vec![0.0, 0.0, 0.0, 3.0, 4.0]);
+        // Consuming all samples resets buffers and offset.
+        state.advance(5, 2);
+        assert_eq!(state.read_offset, 0);
+        assert!(state.buffer[0].is_empty());
+        assert_eq!(state.available_len(2), 0);
+
+        // Large buffer compacts when read_offset >= 4096 and >= half max_len.
+        state.buffer = vec![vec![1.0; 6000], vec![2.0; 6000]];
+        state.advance(4096, 2);
+        assert_eq!(state.read_offset, 0);
+        assert_eq!(state.buffer[0].len(), 1904);
+        assert_eq!(state.available_len(2), 1904);
     }
 }
