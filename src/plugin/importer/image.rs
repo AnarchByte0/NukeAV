@@ -418,7 +418,7 @@ pub fn worker_thread_loop(
                                         frame_number: requested_frame,
                                         frame: prev_frame_clone,
                                     });
-                                    prev_frame_clone = ptr::null_mut(); // ownership transferred to cache
+                                    // Ownership transferred to cache; breaking skips free.
                                     last_decoded_frame = requested_frame;
                                     break;
                                 }
@@ -740,11 +740,10 @@ pub unsafe fn import_image_shared(shared: &ImporterShared, param2: *mut c_void) 
             }
             sws_guard.insert(0, CachedSws { ctx, params });
             if sws_guard.len() > MAX_SWS_CACHE
-                && let Some(mut evicted) = sws_guard.pop()
+                && let Some(evicted) = sws_guard.pop()
                 && !evicted.ctx.is_null()
             {
                 sws_freeContext(evicted.ctx);
-                evicted.ctx = ptr::null_mut();
             }
             ctx
         };

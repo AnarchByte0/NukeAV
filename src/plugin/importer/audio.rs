@@ -197,7 +197,7 @@ pub unsafe fn handle_import_audio(param1: *mut c_void, param2: *mut c_void) -> p
                                 1
                             };
                             let mut in_ptrs_stack = [ptr::null::<u8>(); 16];
-                            let mut in_ptrs_vec: Vec<*const u8>;
+                            let in_ptrs_vec: Vec<*const u8>;
                             let in_ptrs: &[*const u8] = if in_planes <= 16 {
                                 for ch in 0..in_planes {
                                     in_ptrs_stack[ch] = frame_plane(ch);
