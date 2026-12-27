@@ -23,6 +23,82 @@ const AV_NOPTS_VALUE: i64 = i64::MIN;
 // FFERRTAG('E','O','F',' ') = -541478725; function-like macro, not in bindgen output.
 const AVERROR_EOF: i32 = -541_478_725;
 
+/// Where an MPEG-TS seek should land.
+#[derive(Debug, PartialEq, Eq)]
+enum TsSeekPlan {
+    /// Seek to byte 0; only valid near the start of the file.
+    ByteZero,
+    /// Timestamp seek (AVSEEK_FLAG_BACKWARD) to this pts.
+    Timestamp(i64),
+}
+
+/// Pure MPEG-TS seek calculation: preroll `preroll_secs` before the
+/// target so HEVC reference pictures can be recovered. Byte-0 seeking
+/// is only used when the prerolled position is at or before the stream
+/// origin; late seeks in long recordings keep growing the timestamp
+/// preroll instead of jumping back to the start of the file.
+fn ts_seek_plan(
+    target_pts: i64,
+    origin: i64,
+    preroll_secs: f64,
+    time_base_num: i32,
+    time_base_den: i32,
+) -> TsSeekPlan {
+    let preroll = if time_base_den > 0 {
+        (preroll_secs * time_base_den as f64 / time_base_num.max(1) as f64) as i64
+    } else {
+        0
+    };
+    let seek_pts = target_pts.saturating_sub(preroll);
+    if seek_pts <= origin {
+        TsSeekPlan::ByteZero
+    } else {
+        TsSeekPlan::Timestamp(seek_pts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ts_seek_plan, TsSeekPlan};
+
+    // 90 kHz MPEG-TS time base: 1/90000.
+    const NUM: i32 = 1;
+    const DEN: i32 = 90_000;
+    const ORIGIN: i64 = 1_000_000;
+
+    #[test]
+    fn early_target_seeks_to_byte_zero() {
+        // Target 2s after origin with a 5s preroll lands before origin.
+        let target = ORIGIN + 2 * DEN as i64;
+        assert_eq!(ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN), TsSeekPlan::ByteZero);
+        // Exactly at origin after preroll is still byte 0.
+        let target = ORIGIN + 5 * DEN as i64;
+        assert_eq!(ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN), TsSeekPlan::ByteZero);
+    }
+
+    #[test]
+    fn mid_target_prerolls_five_seconds() {
+        let target = ORIGIN + 60 * DEN as i64;
+        assert_eq!(
+            ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN),
+            TsSeekPlan::Timestamp(ORIGIN + 55 * DEN as i64)
+        );
+    }
+
+    #[test]
+    fn late_overshoot_grows_preroll_instead_of_byte_zero() {
+        // One hour in: even the largest overshoot preroll (40s) must
+        // stay a timestamp seek, never byte 0.
+        let target = ORIGIN + 3600 * DEN as i64;
+        for secs in [10.0, 20.0, 40.0] {
+            assert_eq!(
+                ts_seek_plan(target, ORIGIN, secs, NUM, DEN),
+                TsSeekPlan::Timestamp(target - (secs as i64) * DEN as i64)
+            );
+        }
+    }
+}
+
 /// Map an `AVCOL_SPC_*` value to an `SWS_CS_*` matrix for sws conversion.
 /// Unspecified matrices default to BT.709 for HD widths and BT.601 for SD,
 /// instead of swscale's BT.601 default shifting colors on HD sources.
@@ -190,13 +266,14 @@ pub fn worker_thread_loop(
                         // produce corrupt frames with missing references.
                         // MPEG-TS timestamp seeking is not necessarily keyframe
                         // seeking. Preroll to recover HEVC reference pictures.
-                        let preroll = (5.0 * time_base.den as f64 / time_base.num.max(1) as f64) as i64;
                         let origin = if start_time == AV_NOPTS_VALUE { 0 } else { start_time };
-                        let seek_pts = if is_ts { target_pts.saturating_sub(preroll) } else { target_pts };
-                        let seek_res = if is_ts && seek_pts <= origin {
-                            av_seek_frame(ffmpeg.format_ctx, -1, 0, AVSEEK_FLAG_BYTE as i32)
+                        let seek_res = if is_ts {
+                            match ts_seek_plan(target_pts, origin, 5.0, time_base.num, time_base.den) {
+                                TsSeekPlan::ByteZero => av_seek_frame(ffmpeg.format_ctx, -1, 0, AVSEEK_FLAG_BYTE as i32),
+                                TsSeekPlan::Timestamp(seek_pts) => av_seek_frame(ffmpeg.format_ctx, video_stream_idx, seek_pts, AVSEEK_FLAG_BACKWARD as i32),
+                            }
                         } else {
-                            av_seek_frame(ffmpeg.format_ctx, video_stream_idx, seek_pts, AVSEEK_FLAG_BACKWARD as i32)
+                            av_seek_frame(ffmpeg.format_ctx, video_stream_idx, target_pts, AVSEEK_FLAG_BACKWARD as i32)
                         };
                         if seek_res < 0 {
                             crate::log_debug!("worker: seek to frame {} failed: {}", requested_frame, seek_res);
@@ -391,12 +468,18 @@ pub fn worker_thread_loop(
                                 overshoot_seeks += 1;
                                 last_decoded_frame = requested_frame;
                                 let origin = if start_time == AV_NOPTS_VALUE { 0 } else { start_time };
-                                let preroll = (5.0 * (1 << overshoot_seeks) as f64 * time_base.den as f64 / time_base.num.max(1) as f64) as i64;
-                                let seek_pts = if is_ts { target_pts.saturating_sub(preroll) } else { target_pts };
-                                let result = if is_ts && (seek_pts <= origin || overshoot_seeks == 3) {
-                                    av_seek_frame(ffmpeg.format_ctx, -1, 0, AVSEEK_FLAG_BYTE as i32)
+                                // Grow the preroll on each overshoot
+                                // (10s -> 20s -> 40s). Byte 0 is only
+                                // for targets near the origin; a late
+                                // seek must never jump to the file start.
+                                let preroll_secs = 5.0 * (1 << overshoot_seeks) as f64;
+                                let result = if is_ts {
+                                    match ts_seek_plan(target_pts, origin, preroll_secs, time_base.num, time_base.den) {
+                                        TsSeekPlan::ByteZero => av_seek_frame(ffmpeg.format_ctx, -1, 0, AVSEEK_FLAG_BYTE as i32),
+                                        TsSeekPlan::Timestamp(seek_pts) => av_seek_frame(ffmpeg.format_ctx, video_stream_idx, seek_pts, AVSEEK_FLAG_BACKWARD as i32),
+                                    }
                                 } else {
-                                    av_seek_frame(ffmpeg.format_ctx, video_stream_idx, seek_pts, AVSEEK_FLAG_BACKWARD as i32)
+                                    av_seek_frame(ffmpeg.format_ctx, video_stream_idx, target_pts, AVSEEK_FLAG_BACKWARD as i32)
                                 };
                                 if result < 0 {
                                     break;
