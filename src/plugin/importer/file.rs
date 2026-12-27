@@ -221,90 +221,85 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     (*codec_ctx).thread_count = 0; // Auto-detect core count
     (*codec_ctx).thread_type = crate::ffmpeg_ffi::FF_THREAD_SLICE as i32;
 
-    let mut chosen_hw_name = "disabled (software fallback)";
-
+    // Try hardware candidates in order, then software. A device context
+    // can be created successfully even when the GPU lacks NVDEC support
+    // for this codec/profile (e.g. AV1 on GTX 16xx / RTX 20xx), so a
+    // failed avcodec_open2 must fall through to the next candidate
+    // (CUDA -> D3D11VA -> software) instead of skipping D3D11VA.
+    // Device contexts are created lazily inside the open loop so a
+    // successful CUDA open does not create and discard a D3D11VA device.
+    let mut candidates: Vec<(Option<AVHWDeviceType>, &'static str)> = Vec::new();
     if crate::utils::importer::is_gpu_acceleration_enabled() && !prefs.force_software && !has_alpha && !hw_unsupported_profile {
         #[cfg(target_os = "macos")]
         {
-            let err = av_hwdevice_ctx_create(
-                &mut hw_device_ctx,
-                AV_HWDEVICE_TYPE_VIDEOTOOLBOX,
-                ptr::null(),
-                ptr::null_mut(),
-                0
-            );
-            if err == 0 {
-                chosen_hw_name = "VideoToolbox";
-            }
+            candidates.push((Some(AV_HWDEVICE_TYPE_VIDEOTOOLBOX), "VideoToolbox"));
         }
         #[cfg(not(target_os = "macos"))]
         {
-            // Try initializing D3D11VA
-            let mut err = av_hwdevice_ctx_create(
-                &mut hw_device_ctx,
-                AV_HWDEVICE_TYPE_D3D11VA,
-                ptr::null(),
-                ptr::null_mut(),
-                0
-            );
+            // A CUDA device alone does not imply that this decoder includes NVDEC.
+            candidates = select_decode_devices(codec);
+        }
+    }
+    candidates.push((None, "software"));
 
-            if err == 0 {
-                chosen_hw_name = "D3D11VA";
-            } else {
-                // Try CUDA
-                err = av_hwdevice_ctx_create(
-                    &mut hw_device_ctx,
-                    AV_HWDEVICE_TYPE_CUDA,
-                    ptr::null(),
-                    ptr::null_mut(),
-                    0
-                );
-                if err == 0 {
-                    chosen_hw_name = "CUDA";
-                }
+    let mut opened = false;
+    let mut need_alloc = false;
+    for (kind, name) in candidates.iter() {
+        let mut device: *mut AVBufferRef = ptr::null_mut();
+        if let Some(kind) = kind {
+            let result = av_hwdevice_ctx_create(&mut device, *kind, ptr::null(), ptr::null_mut(), 0);
+            if result != 0 || device.is_null() {
+                crate::log_debug!("{} device creation failed: {}", name, result);
+                continue;
             }
         }
-    } else {
-        chosen_hw_name = "disabled (disabled via global Adobe GPU preference)";
-    }
-
-    if !hw_device_ctx.is_null() {
-        (*codec_ctx).hw_device_ctx = av_buffer_ref(hw_device_ctx);
-        (*codec_ctx).get_format = Some(get_format);
-    }
-
-    crate::log_debug!("Selected HW Decoder: {}", chosen_hw_name);
-
-    if avcodec_open2(codec_ctx, codec, ptr::null_mut()) < 0 {
-        // `(*codec_ctx).hw_device_ctx` holds its own ref-counted copy from
-        // `av_buffer_ref(hw_device_ctx)`, so `avcodec_free_context(&mut codec_ctx)`
-        // must unref it while `av_buffer_unref(&mut hw_device_ctx)` releases our local reference.
-        let hw_was_set = !hw_device_ctx.is_null();
-        if hw_was_set {
-            av_buffer_unref(&mut hw_device_ctx);
-        }
-        avcodec_free_context(&mut codec_ctx);
-        // HW open can still reject profiles the pre-check missed (e.g.
-        // 10-bit H.264): retry once in software before giving up.
-        let mut retry_ok = false;
-        if hw_was_set {
-            crate::log_debug!("Importer: HW decoder open failed for {}; retrying in software", codec_name);
+        if need_alloc {
             codec_ctx = avcodec_alloc_context3(codec);
-            if !codec_ctx.is_null()
-                && avcodec_parameters_to_context(codec_ctx, video_codec_par) >= 0
+            if codec_ctx.is_null()
+                || avcodec_parameters_to_context(codec_ctx, video_codec_par) < 0
             {
-                (*codec_ctx).thread_count = 0;
-                (*codec_ctx).thread_type = crate::ffmpeg_ffi::FF_THREAD_SLICE as i32;
-                retry_ok = avcodec_open2(codec_ctx, codec, ptr::null_mut()) >= 0;
+                if !codec_ctx.is_null() {
+                    avcodec_free_context(&mut codec_ctx);
+                }
+                if !device.is_null() {
+                    av_buffer_unref(&mut device);
+                }
+                continue;
+            }
+            (*codec_ctx).thread_count = 0;
+            (*codec_ctx).thread_type = crate::ffmpeg_ffi::FF_THREAD_SLICE as i32;
+        }
+        if !device.is_null() {
+            (*codec_ctx).hw_device_ctx = av_buffer_ref(device);
+            (*codec_ctx).get_format = Some(get_format);
+            if *name == "CUDA" {
+                // Reserve surfaces for frames held across seeks by the importer.
+                (*codec_ctx).extra_hw_frames = 8;
             }
         }
-        if !retry_ok {
-            if !codec_ctx.is_null() {
-                avcodec_free_context(&mut codec_ctx);
-            }
-            avformat_close_input(&mut fmt_ctx);
-            return malUnknownError as prMALError;
+        crate::log_debug!("Trying decoder device: {}", name);
+        if avcodec_open2(codec_ctx, codec, ptr::null_mut()) >= 0 {
+            hw_device_ctx = device;
+            opened = true;
+            crate::log_debug!("Selected decoder device: {}", name);
+            break;
         }
+        crate::log_debug!(
+            "Importer: {} decoder open failed for {}; trying next candidate",
+            name,
+            codec_name
+        );
+        // The context holds its own ref-counted copy of the device;
+        // freeing it releases that copy, and we release our local one.
+        avcodec_free_context(&mut codec_ctx);
+        need_alloc = true;
+        if !device.is_null() {
+            av_buffer_unref(&mut device);
+        }
+    }
+    if !opened {
+        avformat_close_input(&mut fmt_ctx);
+        return malUnknownError as prMALError;
     }
     } // if video_stream_idx != -1
 
@@ -527,6 +522,26 @@ pub unsafe fn handle_open_file8(_std_parms: *mut imStdParms, param1: *mut c_void
     *file_ref_ptr = handle;
 
     malNoError as prMALError
+}
+
+/// Hardware decoder candidates in preference order. Only the device
+/// kinds are returned; the caller creates each context lazily and
+/// falls through on `avcodec_open2` failure (CUDA -> D3D11VA).
+#[cfg(not(target_os = "macos"))]
+unsafe fn select_decode_devices(codec: *const AVCodec) -> Vec<(Option<AVHWDeviceType>, &'static str)> {
+    let mut devices = Vec::new();
+    for (kind, name) in [(AV_HWDEVICE_TYPE_CUDA, "CUDA"), (AV_HWDEVICE_TYPE_D3D11VA, "D3D11VA")] {
+        let supported = (0..).map_while(|index| unsafe {
+            avcodec_get_hw_config(codec, index).as_ref()
+        }).any(|cfg| cfg.device_type == kind
+            && (cfg.methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX as i32) != 0);
+        if !supported {
+            crate::log_debug!("Decoder has no {} hardware support", name);
+            continue;
+        }
+        devices.push((Some(kind), name));
+    }
+    devices
 }
 
 pub unsafe fn handle_quiet_file(_param1: *mut c_void) -> prMALError {

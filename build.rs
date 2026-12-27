@@ -258,7 +258,7 @@ fn hack_portfile(vcpkg_dir: &Path, target_os: &str) {
     }
     
     let hwaccel_flags = if target_os == "windows" {
-        " --enable-hwaccel=h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,vp9_d3d11va,vp9_d3d11va2"
+        " --enable-nvdec --enable-hwaccel=hevc_nvdec,h264_nvdec,av1_nvdec,vp9_nvdec,h264_d3d11va,h264_d3d11va2,hevc_d3d11va,hevc_d3d11va2,av1_d3d11va,av1_d3d11va2,vp9_d3d11va,vp9_d3d11va2"
     } else if target_os == "macos" {
         " --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox,av1_videotoolbox,vp9_videotoolbox"
     } else {
@@ -633,6 +633,16 @@ fn main() {
             let p = Path::new(sys_inc);
             if p.exists() {
                 builder = builder.clang_arg(format!("-isystem{}", p.display()));
+            }
+        }
+        if let Ok(root) = env::var("MINGW_ROOT") {
+            for sys_inc in [
+                PathBuf::from(&root).join("include"),
+                PathBuf::from(&root).join("x86_64-w64-mingw32/include"),
+            ] {
+                if sys_inc.exists() {
+                    builder = builder.clang_arg(format!("-isystem{}", sys_inc.display()));
+                }
             }
         }
     } else if target_os == "macos" {
