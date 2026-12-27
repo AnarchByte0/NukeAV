@@ -57,48 +57,6 @@ fn ts_seek_plan(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ts_seek_plan, TsSeekPlan};
-
-    // 90 kHz MPEG-TS time base: 1/90000.
-    const NUM: i32 = 1;
-    const DEN: i32 = 90_000;
-    const ORIGIN: i64 = 1_000_000;
-
-    #[test]
-    fn early_target_seeks_to_byte_zero() {
-        // Target 2s after origin with a 5s preroll lands before origin.
-        let target = ORIGIN + 2 * DEN as i64;
-        assert_eq!(ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN), TsSeekPlan::ByteZero);
-        // Exactly at origin after preroll is still byte 0.
-        let target = ORIGIN + 5 * DEN as i64;
-        assert_eq!(ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN), TsSeekPlan::ByteZero);
-    }
-
-    #[test]
-    fn mid_target_prerolls_five_seconds() {
-        let target = ORIGIN + 60 * DEN as i64;
-        assert_eq!(
-            ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN),
-            TsSeekPlan::Timestamp(ORIGIN + 55 * DEN as i64)
-        );
-    }
-
-    #[test]
-    fn late_overshoot_grows_preroll_instead_of_byte_zero() {
-        // One hour in: even the largest overshoot preroll (40s) must
-        // stay a timestamp seek, never byte 0.
-        let target = ORIGIN + 3600 * DEN as i64;
-        for secs in [10.0, 20.0, 40.0] {
-            assert_eq!(
-                ts_seek_plan(target, ORIGIN, secs, NUM, DEN),
-                TsSeekPlan::Timestamp(target - (secs as i64) * DEN as i64)
-            );
-        }
-    }
-}
-
 /// Map an `AVCOL_SPC_*` value to an `SWS_CS_*` matrix for sws conversion.
 /// Unspecified matrices default to BT.709 for HD widths and BT.601 for SD,
 /// instead of swscale's BT.601 default shifting colors on HD sources.
@@ -926,5 +884,42 @@ mod tests {
         assert!(!vfr_gap_should_clamp(i32::MIN, 15, 20));
         assert!(!vfr_gap_should_clamp(20, 15, 20));
         assert!(!vfr_gap_should_clamp(10, 15, 15));
+    }
+
+    // 90 kHz MPEG-TS time base: 1/90000.
+    const NUM: i32 = 1;
+    const DEN: i32 = 90_000;
+    const ORIGIN: i64 = 1_000_000;
+
+    #[test]
+    fn early_target_seeks_to_byte_zero() {
+        // Target 2s after origin with a 5s preroll lands before origin.
+        let target = ORIGIN + 2 * DEN as i64;
+        assert_eq!(ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN), TsSeekPlan::ByteZero);
+        // Exactly at origin after preroll is still byte 0.
+        let target = ORIGIN + 5 * DEN as i64;
+        assert_eq!(ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN), TsSeekPlan::ByteZero);
+    }
+
+    #[test]
+    fn mid_target_prerolls_five_seconds() {
+        let target = ORIGIN + 60 * DEN as i64;
+        assert_eq!(
+            ts_seek_plan(target, ORIGIN, 5.0, NUM, DEN),
+            TsSeekPlan::Timestamp(ORIGIN + 55 * DEN as i64)
+        );
+    }
+
+    #[test]
+    fn late_overshoot_grows_preroll_instead_of_byte_zero() {
+        // One hour in: even the largest overshoot preroll (40s) must
+        // stay a timestamp seek, never byte 0.
+        let target = ORIGIN + 3600 * DEN as i64;
+        for secs in [10.0, 20.0, 40.0] {
+            assert_eq!(
+                ts_seek_plan(target, ORIGIN, secs, NUM, DEN),
+                TsSeekPlan::Timestamp(target - (secs as i64) * DEN as i64)
+            );
+        }
     }
 }
