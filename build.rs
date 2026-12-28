@@ -936,6 +936,19 @@ fn main() {
     } else if target_os == "macos" {
         // x265 (and other C++ deps) need libc++ on macOS.
         println!("cargo:rustc-link-lib=c++");
+        // FFmpeg's VideoToolbox backend uses @available(...), which references
+        // ___isPlatformVersionAtLeast from Apple Clang's libclang_rt.osx.a.
+        // With ThinLTO + rustc's -nodefaultlibs, link clang_rt.osx explicitly.
+        if let Ok(out) = Command::new("clang").arg("--print-resource-dir").output()
+            && out.status.success()
+        {
+            let resource_dir = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let darwin_lib = Path::new(&resource_dir).join("lib").join("darwin");
+            if darwin_lib.join("libclang_rt.osx.a").exists() {
+                println!("cargo:rustc-link-search=native={}", darwin_lib.display());
+                println!("cargo:rustc-link-lib=static=clang_rt.osx");
+            }
+        }
         println!("cargo:rustc-link-lib=framework=CoreFoundation");
         println!("cargo:rustc-link-lib=framework=CoreVideo");
         println!("cargo:rustc-link-lib=framework=CoreMedia");
